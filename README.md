@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="pingwatch logo" width="160"></p>
+
 # pingwatch
 
 Dead-man switch for cron jobs. Late or failed ping sends an ntfy push. Single static Go binary, stdlib only,

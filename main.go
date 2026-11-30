@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -28,6 +29,9 @@ import (
 
 	_ "modernc.org/sqlite"
 )
+
+//go:embed assets/favicon.png
+var favicon []byte
 
 var (
 	slugRe  = regexp.MustCompile(`^[a-z0-9_.-]{1,100}$`)
@@ -343,6 +347,12 @@ func text(w http.ResponseWriter, body string, code int) {
 }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/favicon.png" || r.URL.Path == "/favicon.ico" {
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Write(favicon)
+		return
+	}
 	parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 4)
 	for len(parts) < 4 {
 		parts = append(parts, "")
@@ -637,7 +647,7 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 	}
 	esc := html.EscapeString
 	var b strings.Builder
-	b.WriteString(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>pingwatch</title><style>body{font:14px/1.4 system-ui,sans-serif;margin:0;padding:1.5rem;max-width:1100px;margin-inline:auto;color-scheme:light dark}
+	b.WriteString(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>pingwatch</title><link rel=icon href=/favicon.png><style>body{font:14px/1.4 system-ui,sans-serif;margin:0;padding:1.5rem;max-width:1100px;margin-inline:auto;color-scheme:light dark}
 h1{font-size:1.2rem;margin:0 0 1rem}h1 small{font-weight:400;opacity:.6;font-size:.75em;margin-left:.4em}
 .c{position:relative;border:1px solid #8884;border-radius:10px;padding:.8rem 1rem;margin-bottom:.7rem;background:#8881}
 .i{display:grid;grid-template-columns:13rem 5rem 11rem 15rem 8rem 1fr;gap:.4rem 1rem;align-items:start;margin-bottom:.6rem;padding-right:3rem}.i .n{font-weight:600;font-size:1.05rem;overflow:hidden;text-overflow:ellipsis}
