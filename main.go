@@ -560,8 +560,8 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 	}
 	esc := html.EscapeString
 	var b strings.Builder
-	b.WriteString(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>pingwatch</title>` +
-		`<style>body{font:14px system-ui;margin:1em}td,th{padding:.3em .8em;text-align:left}tr:nth-child(even){background:#8881}form{margin:0}</style>` +
+	b.WriteString(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>pingwatch</title>` +
+		`<style>body{font:14px system-ui;margin:1em}td,th{padding:.3em .8em;text-align:left}tr:nth-child(even){background:#8881}form{margin:0}@media(max-width:700px){tr:has(th){display:none}table,tbody,tr,td{display:block}tr{padding:.5em 0;border-bottom:1px solid #8884}td{padding:.2em .4em}td:nth-child(3)::before{content:"last ping: "}td:nth-child(4)::before{content:"due: "}td:empty{display:none}form input,form select,form button{font-size:16px;margin:.15em 0}}</style>` +
 		`<table><tr><th>check<th>status<th>last ping<th>due<th>run<th>last body<th>settings<th></tr>`)
 	for _, c := range rows {
 		act := "/" + esc(key) + "/" + esc(c.Slug)
