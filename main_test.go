@@ -175,3 +175,30 @@ func TestPauseAndPersist(t *testing.T) {
 		t.Fatal("not deleted")
 	}
 }
+
+func TestLastIP(t *testing.T) {
+	e := setup(t)
+	req := func(path, remote, hdr string) {
+		r := httptest.NewRequest("GET", path, nil)
+		r.RemoteAddr = remote
+		if hdr != "" {
+			r.Header.Set("X-Forwarded-For", hdr)
+		}
+		e.a.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	req("/k/j?create=1", "10.0.0.1:5555", "")
+	if ip := e.chk("j").LastIP; ip != "10.0.0.1" {
+		t.Fatal(ip)
+	}
+	req("/k/j", "127.0.0.1:1", "2001:db8::1, 10.9.9.9")
+	if ip := e.chk("j").LastIP; ip != "2001:db8::1" {
+		t.Fatal(ip)
+	}
+	req("/k/j", "127.0.0.1:1", "junk")
+	if ip := e.chk("j").LastIP; ip != "127.0.0.1" {
+		t.Fatal(ip)
+	}
+	if out := e.want(200, "GET", "/k/status?html"); !strings.Contains(out, "<summary>details</summary>") || !strings.Contains(out, "127.0.0.1") {
+		t.Fatal(out)
+	}
+}

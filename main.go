@@ -13,10 +13,13 @@ import (
 	"html"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,6 +86,7 @@ type Check struct {
 	StartedAt int64  `json:"started_at,omitempty"`
 	AlertedAt int64  `json:"alerted_at,omitempty"`
 	LastBody  string `json:"last_body,omitempty"`
+	LastIP    string `json:"last_ip,omitempty"`
 	CreatedAt int64  `json:"created_at"`
 }
 
@@ -112,10 +116,11 @@ const schema = `CREATE TABLE IF NOT EXISTS checks (
   started_at INTEGER NOT NULL DEFAULT 0,
   alerted_at INTEGER NOT NULL DEFAULT 0,
   last_body  TEXT NOT NULL DEFAULT '',
+  last_ip    TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL
 ) STRICT`
 
-const cols = `slug,timeout,grace,topic,priority,status,last_ping,started_at,alerted_at,last_body,created_at`
+const cols = `slug,timeout,grace,topic,priority,status,last_ping,started_at,alerted_at,last_body,last_ip,created_at`
 
 func newApp(file string) (*App, error) {
 	db, err := sql.Open("sqlite", "file:"+file+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
@@ -124,6 +129,11 @@ func newApp(file string) (*App, error) {
 	}
 	db.SetMaxOpenConns(1) // one writer; the app mutex serializes anyway
 	if _, err = db.Exec(schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// ponytail: one-off migration for DBs created before last_ip; drop once all are upgraded.
+	if _, err = db.Exec(`ALTER TABLE checks ADD COLUMN last_ip TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		db.Close()
 		return nil, err
 	}
@@ -145,7 +155,7 @@ func (a *App) list(where string, args ...any) ([]*Check, error) {
 	for rows.Next() {
 		c := &Check{}
 		if err := rows.Scan(&c.Slug, &c.Timeout, &c.Grace, &c.Topic, &c.Priority, &c.Status,
-			&c.LastPing, &c.StartedAt, &c.AlertedAt, &c.LastBody, &c.CreatedAt); err != nil {
+			&c.LastPing, &c.StartedAt, &c.AlertedAt, &c.LastBody, &c.LastIP, &c.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -163,9 +173,9 @@ func (a *App) get(slug string) (*Check, error) {
 }
 
 func (a *App) put(c *Check) error {
-	_, err := a.db.Exec(`INSERT OR REPLACE INTO checks (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := a.db.Exec(`INSERT OR REPLACE INTO checks (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 		c.Slug, c.Timeout, c.Grace, c.Topic, c.Priority, c.Status,
-		c.LastPing, c.StartedAt, c.AlertedAt, c.LastBody, c.CreatedAt)
+		c.LastPing, c.StartedAt, c.AlertedAt, c.LastBody, c.LastIP, c.CreatedAt)
 	return err
 }
 
@@ -238,7 +248,7 @@ Params (on any event; they overwrite stored values, absent ones are kept):
 Cron example:
   curl -fsS "{U}/start?create=1&timeout=1d&grace=2h"; backup.sh && curl -fsS "{U}" || curl -fsS "{U}/fail"
 
-Overview: {O}/{K}/status   (add ?html for a table with edit and delete)
+Overview: {O}/{K}/status   (add ?html for a table with edit, delete and details such as the last ping IP)
 `
 
 func usage(origin, key, slug, note string) string {
@@ -297,6 +307,18 @@ func (p params) apply(c *Check) {
 	}
 }
 
+// clientIP: CF-Connecting-IP, then first X-Forwarded-For, then the socket peer.
+// ponytail: trusts proxy headers unconditionally; fine behind the loopback tunnel, spoofable if LISTEN is public.
+func clientIP(r *http.Request) string {
+	h, _, _ := net.SplitHostPort(r.RemoteAddr)
+	for _, v := range []string{r.Header.Get("CF-Connecting-IP"), strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]), h} {
+		if ip, err := netip.ParseAddr(v); err == nil {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
 func text(w http.ResponseWriter, body string, code int) {
 	w.WriteHeader(code)
 	io.WriteString(w, body)
@@ -332,6 +354,21 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	back := func() { http.Redirect(w, r, "/"+key+"/status?html", 303) }
+
+	if event == "body" {
+		// Download the stored last_body as a text file.
+		a.mu.Lock()
+		c, err := a.get(slug)
+		a.mu.Unlock()
+		if err != nil || c == nil {
+			text(w, "not found", 404)
+			return
+		}
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", `attachment; filename="`+slug+`.txt"`)
+		io.WriteString(w, c.LastBody)
+		return
+	}
 
 	if event == "delete" {
 		// POST only: GET must stay side-effect free (link prefetchers, crawlers).
@@ -446,6 +483,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		*row = *prev
 	}
 	p.apply(row)
+	row.LastIP = clientIP(r)
 
 	body := ""
 	if (kind == "ok" || kind == "fail") && r.Method != "GET" && r.Method != "HEAD" {
@@ -538,6 +576,7 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 		StartedAt   *int64  `json:"started_at"`
 		AlertedAt   *int64  `json:"alerted_at"`
 		LastBody    string  `json:"last_body,omitempty"`
+		LastIP      string  `json:"last_ip,omitempty"`
 		CreatedAt   int64   `json:"created_at"`
 		CustomTopic bool    `json:"custom_topic"`
 		DueAt       *string `json:"due_at"`
@@ -546,7 +585,7 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 	rows := make([]row, len(cs))
 	for i, c := range cs {
 		r := row{c.Slug, c.Timeout, c.Grace, c.Priority, c.Status, nz(c.LastPing), nz(c.StartedAt), nz(c.AlertedAt),
-			c.LastBody, c.CreatedAt, c.Topic != "", nil, ""}
+			c.LastBody, c.LastIP, c.CreatedAt, c.Topic != "", nil, ""}
 		if c.Status == "up" {
 			due := c.LastPing + c.Timeout + c.Grace
 			iso := time.Unix(due, 0).UTC().Format("2006-01-02T15:04:05.000Z")
@@ -570,7 +609,8 @@ h1{font-size:1.2rem;margin:0 0 1rem}h1 small{font-weight:400;opacity:.6;font-siz
 .p{justify-self:start}
 .p{color:#fff;border-radius:99px;padding:.1rem .7rem;font-size:.8rem;font-weight:600;text-transform:uppercase}
 .m{opacity:.75}.m b{font-weight:500;opacity:.7;margin-right:.3em}
-.b{font-family:ui-monospace,monospace;font-size:.85em;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+a.b{color:inherit}.b{font-family:ui-monospace,monospace;font-size:.85em;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+details{margin:-.2rem 0 .6rem}summary{cursor:pointer;opacity:.7;width:max-content}details dl{margin:.4rem 0 0;display:grid;grid-template-columns:auto 1fr;gap:.2rem 1rem}details dt{opacity:.6}details dd{margin:0;font-family:ui-monospace,monospace}
 .s{display:flex;align-items:center;gap:.8rem;border-top:1px solid #8883;padding-top:.6rem}.s form{display:flex;align-items:center;gap:.4rem .9rem;margin:0}.s form:first-child{flex:1}.s form:last-child{margin-left:auto}
 label{display:flex;align-items:center;gap:.4rem;white-space:nowrap}
 input,select,button{font:inherit;padding:.3rem .5rem;border:1px solid #8886;border-radius:6px;background:Canvas;color:CanvasText}
@@ -578,14 +618,31 @@ input[name=timeout],input[name=grace]{width:5rem}input[name=topic]{width:9rem}
 button{cursor:pointer;white-space:nowrap;background:#8882}button:hover{background:#8885}
 button.save{background:#27d;border-color:#27d;color:#fff}button.save:hover{background:#16b}
 button.del{color:#d22;border-color:#d225}
-@media(max-width:900px){.i{display:flex;flex-wrap:wrap;gap:.3rem 1rem}.n{flex-basis:100%}.s{flex-wrap:wrap}.s form:first-child{flex-wrap:wrap}}@media(max-width:700px){body{padding:.8rem}.s form{flex-direction:column;align-items:stretch}label{justify-content:space-between}input,select{font-size:16px;width:auto!important;flex:1}.b{white-space:normal}}</style><h1>pingwatch <small>` + esc(version) + `</small></h1>`)
+@media(max-width:900px){.i{display:flex;flex-wrap:wrap;gap:.3rem 1rem}.n{flex-basis:100%}.s{flex-wrap:wrap}.s form:first-child{flex-wrap:wrap}}@media(max-width:700px){body{padding:.8rem}.s form{flex-direction:column;align-items:stretch}label{display:grid;grid-template-columns:4.5rem 1fr}.s form,label{min-width:0;max-width:100%}.s form:first-child{flex-basis:100%}input,select{font-size:16px;width:auto!important;flex:1;min-width:0}.b{white-space:normal}}</style><h1>pingwatch <small>` + esc(version) + `</small></h1>`)
+	state := func(c row) string {
+		// late = up, past its period but still inside grace (no alert sent yet)
+		if c.Status == "up" && now > *c.LastPing+c.Timeout {
+			return "late"
+		}
+		return c.Status
+	}
+	// down/late first, then newest ping first; slug order breaks ties (stable)
+	bad := func(c row) bool { s := state(c); return s == "down" || s == "late" }
+	lp := func(c row) int64 {
+		if c.LastPing == nil {
+			return 0
+		}
+		return *c.LastPing
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if bi, bj := bad(rows[i]), bad(rows[j]); bi != bj {
+			return bi
+		}
+		return lp(rows[i]) > lp(rows[j])
+	})
 	for _, c := range rows {
 		act := "/" + esc(key) + "/" + esc(c.Slug)
-		// late = up, past its period but still inside grace (no alert sent yet)
-		state := c.Status
-		if c.Status == "up" && now > *c.LastPing+c.Timeout {
-			state = "late"
-		}
+		state := state(c)
 		last, run, due := "-", "", "-"
 		if c.LastPing != nil {
 			last = ago(now-*c.LastPing) + " ago"
@@ -620,20 +677,38 @@ button.del{color:#d22;border-color:#d225}
 			ph = "custom (blank=keep, -=reset)"
 		}
 		run = `<span class=m>` + run + `</span>`
-		body = `<span class=b title="` + esc(body) + `">` + esc(body) + `</span>`
+		if c.LastBody != "" {
+			body = `<a class=b href="` + act + `/body" download title="` + esc(c.LastBody) + `">` + esc(body) + `</a>`
+		} else {
+			body = `<span class=b></span>`
+		}
 		fmt.Fprintf(&b, `<div class=c><div class=i><span class=n>%s</span><span class=p style="background:%s">%s</span>`+
 			`<span class=m><b>last ping</b>%s</span><span class=m><b>due</b>%s</span>%s%s</div>`+
+			`<details><summary>details</summary><dl><dt>ip<dd>%s</dl></details>`+
 			`<div class=s><form method=post action="%s/edit">`+
 			`<label>every <input name=timeout value="%s"></label><label>grace <input name=grace value="%s"></label>`+
 			`<label>priority <select name=priority>%s</select></label><label>topic <input name=topic placeholder="%s"></label>`+
 			`<button class=save>Save</button></form>`+
 			`<form method=post action="%s/delete" onsubmit="return confirm('Delete %s?')"><button class=del>Delete</button></form></div></div>`,
-			esc(c.Slug), colors[state], state, last, due, run, body,
+			esc(c.Slug), colors[state], state, last, due, run, body, esc(orDash(c.LastIP)),
 			act, dur(c.Timeout), dur(c.Grace), opts, ph, act, esc(c.Slug))
 	}
+	// ponytail: polls every 10s, re-fetches whole page; add SSE only if many checks or sub-second updates needed
+	b.WriteString(`<script>let d=0;addEventListener("input",()=>d=1);setInterval(async()=>{` +
+		`if(d||document.hidden||document.querySelector("details[open]")||document.activeElement.closest("form"))return;` +
+		`try{const r=await fetch(location.href,{cache:"no-store"});if(!r.ok)return;` +
+		`const t=new DOMParser().parseFromString(await r.text(),"text/html");` +
+		`if(!d&&!document.activeElement.closest("form"))document.body.replaceChildren(...t.body.childNodes)}catch(e){}},10000)</script>`)
 	w.Header().Set("content-type", "text/html; charset=utf-8")
 	w.Header().Set("cache-control", "no-store")
 	io.WriteString(w, b.String())
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 func contains(l []string, s string) bool {
