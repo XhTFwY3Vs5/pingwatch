@@ -406,11 +406,11 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := a.now()
 	q := r.URL.Query()
 	// The lock is held across ntfy calls: serializes pings, so no double recovery push.
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now := a.now() // after lock: timestamps stay monotonic in processing order
 	prev, err := a.get(slug)
 	if err != nil {
 		log.Printf("db: %v", err)
