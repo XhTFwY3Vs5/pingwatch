@@ -1,0 +1,704 @@
+// pingwatch: dead-man switch for cron jobs. Late or failed ping sends an ntfy push.
+// Stdlib only. State is an in-memory map persisted to one JSON file.
+// ponytail: whole map is rewritten on every change; fine to a few thousand checks, switch to SQLite beyond that.
+package main
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"html"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	_ "time/tzdata" // Alpine needs no tzdata package
+)
+
+var (
+	slugRe  = regexp.MustCompile(`^[a-z0-9_.-]{1,100}$`)
+	topicRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	prioRe  = regexp.MustCompile(`^(min|low|default|high|urgent|[1-5])$`)
+	durRe   = regexp.MustCompile(`^(\d+)([smhdw]?)$`)
+	codeRe  = regexp.MustCompile(`^\d+$`)
+	unit    = map[string]int64{"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+)
+
+// parseDuration: seconds or number+s|m|h|d|w, 60 s to 365 d.
+func parseDuration(v string) (int64, bool) {
+	m := durRe.FindStringSubmatch(v)
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || n > 365*86400 { // also guards overflow below
+		return 0, false
+	}
+	s := n * unit[m[2]]
+	return s, s >= 60 && s <= 365*86400
+}
+
+func dur(s int64) string {
+	switch {
+	case s%86400 == 0:
+		return fmt.Sprintf("%dd", s/86400)
+	case s%3600 == 0:
+		return fmt.Sprintf("%dh", s/3600)
+	case s%60 == 0:
+		return fmt.Sprintf("%dm", s/60)
+	}
+	return fmt.Sprintf("%ds", s)
+}
+
+func ago(s int64) string {
+	switch {
+	case s >= 3600:
+		return fmt.Sprintf("%dh", (s+1800)/3600)
+	case s >= 60:
+		return fmt.Sprintf("%dm", (s+30)/60)
+	}
+	return fmt.Sprintf("%ds", s)
+}
+
+// Check: zero value of Topic/Priority/LastPing/StartedAt/AlertedAt means unset.
+type Check struct {
+	Slug      string `json:"slug"`
+	Timeout   int64  `json:"timeout"`
+	Grace     int64  `json:"grace"`
+	Topic     string `json:"topic,omitempty"`
+	Priority  string `json:"priority,omitempty"`
+	Status    string `json:"status"` // new | up | down | paused
+	LastPing  int64  `json:"last_ping,omitempty"`
+	StartedAt int64  `json:"started_at,omitempty"`
+	AlertedAt int64  `json:"alerted_at,omitempty"`
+	LastBody  string `json:"last_body,omitempty"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type App struct {
+	mu        sync.Mutex
+	checks    map[string]*Check
+	file      string
+	key       string
+	ntfyURL   string
+	ntfyTopic string
+	watchdog  string
+	loc       *time.Location
+	defTO     int64
+	defGrace  int64
+	realert   int64 // 0 = alert once
+	now       func() int64
+	hc        *http.Client
+}
+
+func newApp(file string) (*App, error) {
+	a := &App{
+		checks: map[string]*Check{}, file: file, loc: time.UTC, ntfyTopic: "pingwatch",
+		defTO: 86400, defGrace: 3600, hc: &http.Client{Timeout: 10 * time.Second},
+		now: func() int64 { return time.Now().Unix() },
+	}
+	b, err := os.ReadFile(file)
+	if os.IsNotExist(err) {
+		return a, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return a, json.Unmarshal(b, &a.checks)
+}
+
+// save writes tmp + fsync + rename so a crash never leaves a torn file. Caller holds mu.
+func (a *App) save() error {
+	b, err := json.Marshal(a.checks)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(a.dir(), ".checks-*")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return err
+	}
+	return os.Rename(f.Name(), a.file)
+}
+
+func (a *App) dir() string {
+	if i := strings.LastIndexByte(a.file, '/'); i >= 0 {
+		return a.file[:i+1]
+	}
+	return "."
+}
+
+func (a *App) fmtT(t int64) string {
+	return time.Unix(t, 0).In(a.loc).Format("Jan 2, 2006, 3:04 PM")
+}
+
+var kinds = map[string]struct{ title, tags string }{
+	"down":  {"%s is DOWN", "rotating_light"},
+	"still": {"%s still DOWN", "rotating_light"},
+	"fail":  {"%s FAILED", "x"},
+	"up":    {"%s is UP", "white_check_mark"},
+}
+
+// notify returns true on success. Never logs the topic (it embeds a secret) or the error (it holds the URL).
+func (a *App) notify(c *Check, kind, body string) bool {
+	topic := c.Topic
+	if topic == "" {
+		topic = a.ntfyTopic
+	}
+	req, err := http.NewRequest("POST", a.ntfyURL+"/"+topic, strings.NewReader(body))
+	if err != nil {
+		log.Printf("ntfy bad request for %s", c.Slug)
+		return false
+	}
+	prio := "default"
+	if kind != "up" {
+		prio = c.Priority
+		if prio == "" {
+			prio = "high"
+		}
+	}
+	req.Header.Set("X-Title", fmt.Sprintf(kinds[kind].title, c.Slug))
+	req.Header.Set("X-Priority", prio)
+	req.Header.Set("X-Tags", kinds[kind].tags)
+	res, err := a.hc.Do(req)
+	if err != nil {
+		log.Printf("ntfy send failed for %s", c.Slug)
+		return false
+	}
+	res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		log.Printf("ntfy %d for %s", res.StatusCode, c.Slug)
+		return false
+	}
+	return true
+}
+
+const usageTmpl = `{NOTE}
+
+Create "{SLUG}" (create=1 is only needed the first time; later pings can omit it):
+  curl -fsS "{U}?create=1&timeout=1d&grace=1h"
+
+Events (GET, HEAD or POST; a POST body, first 1 KB, is shown as last_body):
+  curl -fsS "{U}"                          success ping
+  curl -fsS "{U}/start"                    job started; alert if no finish within grace
+  curl -fsS "{U}/fail"                     failed: alert now (/1../255 sets the exit code)
+  curl -fsS "{U}/pause"                    no alerts until /resume or the next success
+  curl -fsS "{U}/resume"                   un-pause and restart the clock
+  curl -fsS --data-binary @out.txt "{U}"   success, attach job output
+  curl -fsS -X POST "{U}/delete"           delete the check
+
+Params (on any event; they overwrite stored values, absent ones are kept):
+  timeout=1d        expected period, 60s to 365d: 90s 15m 2h 1d 1w or plain seconds
+  grace=1h          extra wait before alerting; also max run time after /start
+  topic=name        ntfy topic for this check (default: pingwatch)
+  priority=urgent   ntfy priority for DOWN: min low default high urgent, or 1-5
+  create=1          create the check if it does not exist
+
+Cron example:
+  curl -fsS "{U}/start?create=1&timeout=1d&grace=2h"; backup.sh && curl -fsS "{U}" || curl -fsS "{U}/fail"
+
+Overview: {O}/{K}/status   (add ?html for a table with edit and delete)
+`
+
+func usage(origin, key, slug, note string) string {
+	return strings.NewReplacer("{NOTE}", note, "{SLUG}", slug, "{U}", origin+"/"+key+"/"+slug, "{O}", origin, "{K}", key).Replace(usageTmpl)
+}
+
+type params struct {
+	timeout, grace  *int64
+	topic, priority *string
+}
+
+func parseParams(q url.Values) (p params, errMsg string) {
+	for _, k := range []string{"timeout", "grace"} {
+		if !q.Has(k) {
+			continue
+		}
+		v, ok := parseDuration(q.Get(k))
+		if !ok {
+			return p, "bad duration"
+		}
+		if k == "timeout" {
+			p.timeout = &v
+		} else {
+			p.grace = &v
+		}
+	}
+	if q.Has("topic") {
+		v := q.Get("topic")
+		if !topicRe.MatchString(v) {
+			return p, "bad topic"
+		}
+		p.topic = &v
+	}
+	if q.Has("priority") {
+		v := q.Get("priority")
+		if !prioRe.MatchString(v) {
+			return p, "bad priority"
+		}
+		p.priority = &v
+	}
+	return p, ""
+}
+
+func (p params) apply(c *Check) {
+	if p.timeout != nil {
+		c.Timeout = *p.timeout
+	}
+	if p.grace != nil {
+		c.Grace = *p.grace
+	}
+	if p.topic != nil {
+		c.Topic = *p.topic
+	}
+	if p.priority != nil {
+		c.Priority = *p.priority
+	}
+}
+
+func text(w http.ResponseWriter, body string, code int) {
+	w.WriteHeader(code)
+	io.WriteString(w, body)
+}
+
+func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 4)
+	for len(parts) < 4 {
+		parts = append(parts, "")
+	}
+	key, slugRaw, event, extra := parts[0], parts[1], parts[2], parts[3]
+	hk, hp := sha256.Sum256([]byte(key)), sha256.Sum256([]byte(a.key))
+	if key == "" || subtle.ConstantTimeCompare(hk[:], hp[:]) != 1 {
+		text(w, "not found", 404)
+		return
+	}
+	scheme := "http"
+	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+		scheme = "https"
+	}
+	origin := scheme + "://" + r.Host
+	if slugRaw == "" {
+		text(w, usage(origin, key, "<slug>", "pingwatch usage:"), 200)
+		return
+	}
+	if slugRaw == "status" && event == "" {
+		a.status(w, r.URL.Query().Has("html"), key)
+		return
+	}
+	slug := strings.ToLower(slugRaw)
+	if !slugRe.MatchString(slug) || extra != "" {
+		text(w, "bad slug", 400)
+		return
+	}
+	back := func() { http.Redirect(w, r, "/"+key+"/status?html", 303) }
+
+	if event == "delete" {
+		// POST only: GET must stay side-effect free (link prefetchers, crawlers).
+		if r.Method != "POST" {
+			text(w, "use POST", 405)
+			return
+		}
+		a.mu.Lock()
+		delete(a.checks, slug)
+		err := a.save()
+		a.mu.Unlock()
+		if err != nil {
+			log.Printf("save: %v", err)
+			text(w, "save failed", 500)
+			return
+		}
+		back()
+		return
+	}
+
+	now := a.now()
+	q := r.URL.Query()
+	// The lock is held across ntfy calls: serializes pings, so no double recovery push.
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	prev := a.checks[slug]
+	if prev == nil && event != "edit" && q.Get("create") != "1" {
+		text(w, usage(origin, key, slug, fmt.Sprintf("Unknown check %q. Nothing was created.", slug)), 404)
+		return
+	}
+
+	if event == "edit" {
+		// Form from the status page. Blank timeout/grace/topic = keep; topic "-" = reset; priority "" = reset.
+		if r.Method != "POST" {
+			text(w, "use POST", 405)
+			return
+		}
+		if prev == nil {
+			text(w, "not found", 404)
+			return
+		}
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 8192))
+		f, _ := url.ParseQuery(string(b))
+		for _, k := range []string{"timeout", "grace", "topic"} {
+			if f.Get(k) == "" {
+				f.Del(k)
+			}
+		}
+		resetTopic := f.Get("topic") == "-"
+		if resetTopic {
+			f.Del("topic")
+		}
+		resetPrio := f.Has("priority") && f.Get("priority") == ""
+		if resetPrio {
+			f.Del("priority")
+		}
+		p, e := parseParams(f)
+		if e != "" {
+			text(w, e, 400)
+			return
+		}
+		empty := ""
+		if resetTopic {
+			p.topic = &empty
+		}
+		if resetPrio {
+			p.priority = &empty
+		}
+		c := *prev
+		p.apply(&c)
+		a.checks[slug] = &c
+		if err := a.save(); err != nil {
+			log.Printf("save: %v", err)
+			text(w, "save failed", 500)
+			return
+		}
+		back()
+		return
+	}
+
+	code := -1
+	if codeRe.MatchString(event) {
+		if n, err := strconv.Atoi(event); err == nil {
+			code = n
+		}
+	}
+	var kind string
+	switch {
+	case event == "" || code == 0:
+		kind = "ok"
+	case event == "start" || event == "pause" || event == "resume":
+		kind = event
+	case event == "fail" || (code >= 1 && code <= 255):
+		kind = "fail"
+	default:
+		text(w, usage(origin, key, slug, fmt.Sprintf("Unknown event %q.", event)), 400)
+		return
+	}
+
+	p, e := parseParams(q)
+	if e != "" {
+		text(w, e, 400)
+		return
+	}
+
+	// Effective values: stored, then defaults, then this request's params.
+	row := &Check{Slug: slug, Timeout: a.defTO, Grace: a.defGrace, Status: "new", CreatedAt: now}
+	if prev != nil {
+		*row = *prev
+	}
+	p.apply(row)
+
+	body := ""
+	if (kind == "ok" || kind == "fail") && r.Method != "GET" && r.Method != "HEAD" {
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 1024))
+		body = string(b)
+	}
+	wasDown := prev != nil && prev.Status == "down"
+
+	// Push first: if ntfy fails, return 500 and write nothing so the caller's retry re-alerts.
+	switch kind {
+	case "ok":
+		if wasDown {
+			since := ""
+			if prev.LastPing > 0 {
+				since = fmt.Sprintf(" Last success %s ago.", ago(now-prev.LastPing))
+			}
+			if !a.notify(row, "up", "Back up."+since) {
+				text(w, "notify failed", 500)
+				return
+			}
+		}
+		row.Status, row.LastPing, row.StartedAt, row.LastBody, row.AlertedAt = "up", now, 0, body, 0
+	case "fail":
+		if !wasDown {
+			exit := 1
+			if code > 0 {
+				exit = code
+			}
+			msg := fmt.Sprintf("Failed with exit code %d.", exit)
+			if body != "" {
+				msg += "\n" + body
+			}
+			if !a.notify(row, "fail", msg) {
+				text(w, "notify failed", 500)
+				return
+			}
+			row.AlertedAt = now
+		}
+		row.Status, row.StartedAt, row.LastBody = "down", 0, body
+	case "pause":
+		row.Status, row.StartedAt = "paused", 0
+	case "resume":
+		if prev != nil && prev.Status == "paused" {
+			row.Status, row.LastPing, row.StartedAt, row.AlertedAt = "up", now, 0, 0
+		}
+	case "start":
+		row.StartedAt = now
+	}
+
+	a.checks[slug] = row
+	if err := a.save(); err != nil {
+		log.Printf("save: %v", err)
+		text(w, "save failed", 500)
+		return
+	}
+	text(w, "OK", 200)
+}
+
+func (a *App) sorted() []*Check {
+	out := make([]*Check, 0, len(a.checks))
+	for _, c := range a.checks {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
+	return out
+}
+
+func nz(v int64) *int64 {
+	if v == 0 {
+		return nil
+	}
+	return &v
+}
+
+var (
+	colors = map[string]string{"up": "#2a2", "late": "#db0", "down": "#d22", "new": "#888", "paused": "#c80"}
+	prios  = []string{"", "min", "low", "default", "high", "urgent"}
+)
+
+func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
+	now := a.now()
+	a.mu.Lock()
+	cs := a.sorted()
+	type row struct {
+		Slug        string  `json:"slug"`
+		Timeout     int64   `json:"timeout"`
+		Grace       int64   `json:"grace"`
+		Priority    string  `json:"priority,omitempty"`
+		Status      string  `json:"status"`
+		LastPing    *int64  `json:"last_ping"`
+		StartedAt   *int64  `json:"started_at"`
+		AlertedAt   *int64  `json:"alerted_at"`
+		LastBody    string  `json:"last_body,omitempty"`
+		CreatedAt   int64   `json:"created_at"`
+		CustomTopic bool    `json:"custom_topic"`
+		DueAt       *string `json:"due_at"`
+		DueLocal    string  `json:"due_local,omitempty"`
+	}
+	rows := make([]row, len(cs))
+	for i, c := range cs {
+		r := row{c.Slug, c.Timeout, c.Grace, c.Priority, c.Status, nz(c.LastPing), nz(c.StartedAt), nz(c.AlertedAt),
+			c.LastBody, c.CreatedAt, c.Topic != "", nil, ""}
+		if c.Status == "up" {
+			due := c.LastPing + c.Timeout + c.Grace
+			iso := time.Unix(due, 0).UTC().Format("2006-01-02T15:04:05.000Z")
+			r.DueAt, r.DueLocal = &iso, time.Unix(due, 0).In(a.loc).Format("2006-01-02 15:04:05")
+		}
+		rows[i] = r
+	}
+	a.mu.Unlock()
+
+	if !asHTML {
+		w.Header().Set("content-type", "application/json")
+		json.NewEncoder(w).Encode(rows)
+		return
+	}
+	esc := html.EscapeString
+	var b strings.Builder
+	b.WriteString(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>pingwatch</title>` +
+		`<style>body{font:14px system-ui;margin:1em}td,th{padding:.3em .8em;text-align:left}tr:nth-child(even){background:#8881}form{margin:0}</style>` +
+		`<table><tr><th>check<th>status<th>last ping<th>due<th>run<th>last body<th>settings<th></tr>`)
+	for _, c := range rows {
+		act := "/" + esc(key) + "/" + esc(c.Slug)
+		// late = up, past its period but still inside grace (no alert sent yet)
+		state := c.Status
+		if c.Status == "up" && now > *c.LastPing+c.Timeout {
+			state = "late"
+		}
+		last, run, due := "-", "", "-"
+		if c.LastPing != nil {
+			last = ago(now-*c.LastPing) + " ago"
+		}
+		if c.StartedAt != nil {
+			run = "running " + ago(now-*c.StartedAt)
+		}
+		if c.DueLocal != "" {
+			due = esc(c.DueLocal)
+		}
+		body := c.LastBody
+		if len(body) > 200 {
+			body = body[:200]
+		}
+		opts := ""
+		list := prios
+		if c.Priority != "" && !contains(prios, c.Priority) {
+			list = append(append([]string{}, prios...), c.Priority)
+		}
+		for _, o := range list {
+			sel, label := "", o
+			if o == c.Priority {
+				sel = " selected"
+			}
+			if o == "" {
+				label = "high (default)"
+			}
+			opts += fmt.Sprintf(`<option value="%s"%s>%s</option>`, esc(o), sel, esc(label))
+		}
+		ph := "default"
+		if c.CustomTopic {
+			ph = "custom (blank=keep, -=reset)"
+		}
+		fmt.Fprintf(&b, `<tr><td>%s<td style="color:%s"><b>%s</b><td>%s<td>%s<td>%s<td>%s`+
+			`<td><form method=post action="%s/edit">every <input name=timeout value="%s" size=4> grace <input name=grace value="%s" size=4> `+
+			`<select name=priority>%s</select> topic <input name=topic size=8 placeholder="%s"> <button>save</button></form>`+
+			`<td><form method=post action="%s/delete" onsubmit="return confirm('Delete %s?')"><button>delete</button></form></tr>`,
+			esc(c.Slug), colors[state], state, last, due, run, esc(body),
+			act, dur(c.Timeout), dur(c.Grace), opts, ph, act, esc(c.Slug))
+	}
+	b.WriteString("</table>")
+	w.Header().Set("content-type", "text/html; charset=utf-8")
+	w.Header().Set("cache-control", "no-store")
+	io.WriteString(w, b.String())
+}
+
+func contains(l []string, s string) bool {
+	for _, v := range l {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// cron runs once a minute: alerts late/overdue checks and re-alerts checks that stay down.
+func (a *App) cron() {
+	now := a.now()
+	if a.watchdog != "" {
+		go func() {
+			if res, err := a.hc.Get(a.watchdog); err == nil {
+				res.Body.Close()
+			}
+		}()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	changed := false
+	for _, c := range a.sorted() {
+		var kind, msg string
+		switch {
+		case c.Status == "down":
+			if a.realert == 0 || c.AlertedAt+a.realert >= now {
+				continue
+			}
+			kind, msg = "still", "Still down. Never succeeded."
+			if c.LastPing > 0 {
+				msg = fmt.Sprintf("Still down. Last success %s (%s ago).", a.fmtT(c.LastPing), ago(now-c.LastPing))
+			}
+			if c.LastBody != "" {
+				msg += "\n" + c.LastBody
+			}
+		case c.Status == "up" && c.LastPing+c.Timeout+c.Grace < now:
+			kind = "down"
+			msg = fmt.Sprintf("Late. Last ping %s (%s ago). Expected every %s + %s grace.",
+				a.fmtT(c.LastPing), ago(now-c.LastPing), dur(c.Timeout), dur(c.Grace))
+		case (c.Status == "up" || c.Status == "new") && c.StartedAt > 0 && c.StartedAt+c.Grace < now:
+			kind = "down"
+			msg = fmt.Sprintf("Started %s, no finish within %s grace.", a.fmtT(c.StartedAt), dur(c.Grace))
+		default:
+			continue
+		}
+		if !a.notify(c, kind, msg) {
+			continue // retry next minute
+		}
+		c.Status, c.AlertedAt = "down", now
+		if kind == "down" {
+			c.StartedAt = 0
+		}
+		changed = true
+	}
+	if changed {
+		if err := a.save(); err != nil {
+			log.Printf("save: %v", err)
+		}
+	}
+}
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func envDur(k, def string) int64 {
+	v := env(k, def)
+	if v == "0" && k == "REALERT_EVERY" {
+		return 0
+	}
+	s, ok := parseDuration(v)
+	if !ok {
+		log.Fatalf("bad %s", k)
+	}
+	return s
+}
+
+func main() {
+	a, err := newApp(env("DATA", "/var/lib/pingwatch/checks.json"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if a.key = os.Getenv("PING_KEY"); a.key == "" {
+		log.Fatal("PING_KEY required (openssl rand -hex 16)")
+	}
+	a.ntfyURL = strings.TrimRight(env("NTFY_URL", "https://ntfy.sh"), "/")
+	a.ntfyTopic = env("NTFY_TOPIC", "pingwatch")
+	a.watchdog = os.Getenv("HC_WATCHDOG_URL")
+	a.defTO, a.defGrace, a.realert = envDur("DEFAULT_TIMEOUT", "1d"), envDur("DEFAULT_GRACE", "1h"), envDur("REALERT_EVERY", "6h")
+	if a.loc, err = time.LoadLocation(env("TZ", "UTC")); err != nil {
+		log.Fatal(err)
+	}
+	go func() {
+		a.cron()
+		for range time.Tick(time.Minute) {
+			a.cron()
+		}
+	}()
+	srv := &http.Server{
+		Addr: env("LISTEN", "127.0.0.1:8080"), Handler: a,
+		ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
+	}
+	log.Fatal(srv.ListenAndServe())
+}

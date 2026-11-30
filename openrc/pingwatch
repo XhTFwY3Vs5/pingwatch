@@ -1,0 +1,11 @@
+#!/sbin/openrc-run
+# /etc/init.d/pingwatch ; config in /etc/conf.d/pingwatch (PING_KEY, NTFY_URL, ...)
+name=pingwatch
+command=/usr/local/bin/pingwatch
+command_user=pingwatch:pingwatch
+command_background=true
+pidfile=/run/pingwatch.pid
+output_log=/var/log/pingwatch.log
+error_log=/var/log/pingwatch.log
+export PING_KEY NTFY_URL NTFY_TOPIC TZ DEFAULT_TIMEOUT DEFAULT_GRACE REALERT_EVERY HC_WATCHDOG_URL LISTEN DATA
+depend() { need net; }
