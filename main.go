@@ -87,6 +87,12 @@ type Check struct {
 	AlertedAt int64  `json:"alerted_at,omitempty"`
 	LastBody  string `json:"last_body,omitempty"`
 	LastIP    string `json:"last_ip,omitempty"`
+	LastUA    string `json:"last_ua,omitempty"`
+	LastEvent string `json:"last_event,omitempty"`    // ok | fail | start | pause | resume
+	LastExit  int64  `json:"last_exit,omitempty"`     // exit code of the last /fail; 0 after a success
+	LastDur   int64  `json:"last_duration,omitempty"` // seconds from /start to the last finish; 0 = no /start seen
+	LastStart int64  `json:"last_start,omitempty"`
+	LastFail  int64  `json:"last_fail,omitempty"`
 	CreatedAt int64  `json:"created_at"`
 }
 
@@ -117,10 +123,16 @@ const schema = `CREATE TABLE IF NOT EXISTS checks (
   alerted_at INTEGER NOT NULL DEFAULT 0,
   last_body  TEXT NOT NULL DEFAULT '',
   last_ip    TEXT NOT NULL DEFAULT '',
+  last_ua    TEXT NOT NULL DEFAULT '',
+  last_event TEXT NOT NULL DEFAULT '',
+  last_exit  INTEGER NOT NULL DEFAULT 0,
+  last_dur   INTEGER NOT NULL DEFAULT 0,
+  last_start INTEGER NOT NULL DEFAULT 0,
+  last_fail  INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 ) STRICT`
 
-const cols = `slug,timeout,grace,topic,priority,status,last_ping,started_at,alerted_at,last_body,last_ip,created_at`
+const cols = `slug,timeout,grace,topic,priority,status,last_ping,started_at,alerted_at,last_body,last_ip,last_ua,last_event,last_exit,last_dur,last_start,last_fail,created_at`
 
 func newApp(file string) (*App, error) {
 	db, err := sql.Open("sqlite", "file:"+file+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
@@ -132,10 +144,16 @@ func newApp(file string) (*App, error) {
 		db.Close()
 		return nil, err
 	}
-	// ponytail: one-off migration for DBs created before last_ip; drop once all are upgraded.
-	if _, err = db.Exec(`ALTER TABLE checks ADD COLUMN last_ip TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		db.Close()
-		return nil, err
+	// ponytail: add-column migration for older DBs; drop entries once all are upgraded.
+	for _, col := range []string{"last_ip TEXT", "last_ua TEXT", "last_event TEXT", "last_exit INTEGER", "last_dur INTEGER", "last_start INTEGER", "last_fail INTEGER"} {
+		def := " NOT NULL DEFAULT 0"
+		if strings.HasSuffix(col, "TEXT") {
+			def = " NOT NULL DEFAULT ''"
+		}
+		if _, err = db.Exec("ALTER TABLE checks ADD COLUMN " + col + def); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			db.Close()
+			return nil, err
+		}
 	}
 	return &App{
 		db: db, loc: time.UTC, ntfyTopic: "pingwatch",
@@ -155,7 +173,7 @@ func (a *App) list(where string, args ...any) ([]*Check, error) {
 	for rows.Next() {
 		c := &Check{}
 		if err := rows.Scan(&c.Slug, &c.Timeout, &c.Grace, &c.Topic, &c.Priority, &c.Status,
-			&c.LastPing, &c.StartedAt, &c.AlertedAt, &c.LastBody, &c.LastIP, &c.CreatedAt); err != nil {
+			&c.LastPing, &c.StartedAt, &c.AlertedAt, &c.LastBody, &c.LastIP, &c.LastUA, &c.LastEvent, &c.LastExit, &c.LastDur, &c.LastStart, &c.LastFail, &c.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -173,9 +191,9 @@ func (a *App) get(slug string) (*Check, error) {
 }
 
 func (a *App) put(c *Check) error {
-	_, err := a.db.Exec(`INSERT OR REPLACE INTO checks (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := a.db.Exec(`INSERT OR REPLACE INTO checks (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		c.Slug, c.Timeout, c.Grace, c.Topic, c.Priority, c.Status,
-		c.LastPing, c.StartedAt, c.AlertedAt, c.LastBody, c.LastIP, c.CreatedAt)
+		c.LastPing, c.StartedAt, c.AlertedAt, c.LastBody, c.LastIP, c.LastUA, c.LastEvent, c.LastExit, c.LastDur, c.LastStart, c.LastFail, c.CreatedAt)
 	return err
 }
 
@@ -483,7 +501,8 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		*row = *prev
 	}
 	p.apply(row)
-	row.LastIP = clientIP(r)
+	row.LastIP, row.LastEvent = clientIP(r), kind
+	row.LastUA = strings.ToValidUTF8(r.UserAgent()[:min(len(r.UserAgent()), 200)], "")
 
 	body := ""
 	if (kind == "ok" || kind == "fail") && r.Method != "GET" && r.Method != "HEAD" {
@@ -491,6 +510,16 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body = string(b)
 	}
 	wasDown := prev != nil && prev.Status == "down"
+	exit := 1
+	if code > 0 {
+		exit = code
+	}
+	if kind == "ok" || kind == "fail" {
+		row.LastDur, row.LastExit = 0, 0
+		if row.StartedAt > 0 {
+			row.LastDur = now - row.StartedAt
+		}
+	}
 
 	// Push first: if ntfy fails, return 500 and write nothing so the caller's retry re-alerts.
 	switch kind {
@@ -508,10 +537,6 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		row.Status, row.LastPing, row.StartedAt, row.LastBody, row.AlertedAt = "up", now, 0, body, 0
 	case "fail":
 		if !wasDown {
-			exit := 1
-			if code > 0 {
-				exit = code
-			}
 			msg := fmt.Sprintf("Failed with exit code %d.", exit)
 			if body != "" {
 				msg += "\n" + body
@@ -522,7 +547,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			row.AlertedAt = now
 		}
-		row.Status, row.StartedAt, row.LastBody = "down", 0, body
+		row.Status, row.StartedAt, row.LastBody, row.LastExit, row.LastFail = "down", 0, body, int64(exit), now
 	case "pause":
 		row.Status, row.StartedAt = "paused", 0
 	case "resume":
@@ -530,7 +555,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			row.Status, row.LastPing, row.StartedAt, row.AlertedAt = "up", now, 0, 0
 		}
 	case "start":
-		row.StartedAt = now
+		row.StartedAt, row.LastStart = now, now
 	}
 
 	if err := a.put(row); err != nil {
@@ -577,6 +602,12 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 		AlertedAt   *int64  `json:"alerted_at"`
 		LastBody    string  `json:"last_body,omitempty"`
 		LastIP      string  `json:"last_ip,omitempty"`
+		LastUA      string  `json:"last_ua,omitempty"`
+		LastEvent   string  `json:"last_event,omitempty"`
+		LastExit    int64   `json:"last_exit,omitempty"`
+		LastDur     int64   `json:"last_duration,omitempty"`
+		LastStart   *int64  `json:"last_start"`
+		LastFail    *int64  `json:"last_fail"`
 		CreatedAt   int64   `json:"created_at"`
 		CustomTopic bool    `json:"custom_topic"`
 		DueAt       *string `json:"due_at"`
@@ -585,7 +616,7 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 	rows := make([]row, len(cs))
 	for i, c := range cs {
 		r := row{c.Slug, c.Timeout, c.Grace, c.Priority, c.Status, nz(c.LastPing), nz(c.StartedAt), nz(c.AlertedAt),
-			c.LastBody, c.LastIP, c.CreatedAt, c.Topic != "", nil, ""}
+			c.LastBody, c.LastIP, c.LastUA, c.LastEvent, c.LastExit, c.LastDur, nz(c.LastStart), nz(c.LastFail), c.CreatedAt, c.Topic != "", nil, ""}
 		if c.Status == "up" {
 			due := c.LastPing + c.Timeout + c.Grace
 			iso := time.Unix(due, 0).UTC().Format("2006-01-02T15:04:05.000Z")
@@ -676,20 +707,39 @@ button.del{color:#d22;border-color:#d225}
 		if c.CustomTopic {
 			ph = "custom (blank=keep, -=reset)"
 		}
+		at := func(t *int64) string {
+			if t == nil {
+				return "-"
+			}
+			return a.fmtT(*t) + " (" + ago(now-*t) + " ago)"
+		}
+		ev := orDash(c.LastEvent)
+		if c.LastEvent == "fail" {
+			ev += fmt.Sprintf(" (exit %d)", c.LastExit)
+		}
+		d := "-"
+		if c.LastDur > 0 {
+			d = ago(c.LastDur)
+		}
+		det := ""
+		for _, kv := range [][2]string{{"ip", orDash(c.LastIP)}, {"user-agent", orDash(c.LastUA)}, {"last event", ev},
+			{"run time", d}, {"last start", at(c.LastStart)}, {"last failure", at(c.LastFail)}} {
+			det += "<div><dt>" + kv[0] + "<dd>" + esc(kv[1]) + "</div>"
+		}
 		run = `<span class=m>` + run + `</span>`
 		if c.LastBody != "" {
 			body = `<a class=b href="` + act + `/body" download title="` + esc(c.LastBody) + `">` + esc(body) + `</a>`
 		} else {
 			body = `<span class=b></span>`
 		}
-		fmt.Fprintf(&b, `<div class=c><div class=i><details class=n><summary>%s</summary><dl><div><dt>ip<dd>%s</div></dl></details><span class=p style="background:%s">%s</span>`+
+		fmt.Fprintf(&b, `<div class=c><div class=i><details class=n><summary>%s</summary><dl>%s</dl></details><span class=p style="background:%s">%s</span>`+
 			`<span class=m><b>last ping</b>%s</span><span class=m><b>due</b>%s</span>%s%s</div>`+
 			`<div class=s><form method=post action="%s/edit">`+
 			`<label>every <input name=timeout value="%s"></label><label>grace <input name=grace value="%s"></label>`+
 			`<label>priority <select name=priority>%s</select></label><label>topic <input name=topic placeholder="%s"></label>`+
 			`<button class=save>Save</button></form>`+
 			`<form method=post action="%s/delete" onsubmit="return confirm('Delete %s?')"><button class=del>Delete</button></form></div></div>`,
-			esc(c.Slug), esc(orDash(c.LastIP)), colors[state], state, last, due, run, body,
+			esc(c.Slug), det, colors[state], state, last, due, run, body,
 			act, dur(c.Timeout), dur(c.Grace), opts, ph, act, esc(c.Slug))
 	}
 	// ponytail: polls every 10s, re-fetches whole page; add SSE only if many checks or sub-second updates needed
@@ -765,7 +815,7 @@ func (a *App) cron() {
 		}
 		c.Status, c.AlertedAt = "down", now
 		if kind == "down" {
-			c.StartedAt = 0
+			c.StartedAt, c.LastFail = 0, now
 		}
 		if err := a.put(c); err != nil {
 			log.Printf("db: %v", err) // alert resent next minute

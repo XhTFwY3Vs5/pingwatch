@@ -202,3 +202,40 @@ func TestLastIP(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestDetails(t *testing.T) {
+	e := setup(t)
+	e.want(200, "GET", "/k/j?create=1")
+	e.want(200, "GET", "/k/j/start")
+	e.now += 42
+	e.want(200, "GET", "/k/j/7")
+	c := e.chk("j")
+	if c.LastEvent != "fail" || c.LastExit != 7 || c.LastDur != 42 || c.LastStart != 1_000_000 || c.LastFail != e.now {
+		t.Fatalf("%+v", c)
+	}
+	e.want(200, "GET", "/k/j")
+	if c = e.chk("j"); c.LastEvent != "ok" || c.LastExit != 0 || c.LastDur != 0 || c.LastFail != 1_000_042 {
+		t.Fatalf("%+v", c)
+	}
+	e.now += 99999
+	e.a.cron()
+	if c = e.chk("j"); c.LastFail != e.now {
+		t.Fatalf("%+v", c)
+	}
+	// old schema upgrades in place
+	e.a.db.Close()
+	e.a.db = nil
+	e.file = filepath.Join(t.TempDir(), "old.db")
+	e.open()
+	e.a.db.Exec("DROP TABLE checks")
+	e.a.db.Exec(`CREATE TABLE checks (slug TEXT PRIMARY KEY, timeout INTEGER NOT NULL, grace INTEGER NOT NULL, topic TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'new', last_ping INTEGER NOT NULL DEFAULT 0, started_at INTEGER NOT NULL DEFAULT 0, alerted_at INTEGER NOT NULL DEFAULT 0, last_body TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL) STRICT`)
+	e.a.db.Exec(`INSERT INTO checks (slug,timeout,grace,created_at) VALUES ('o',60,60,1)`)
+	e.a.db.Close()
+	e.open()
+	if c = e.chk("o"); c == nil || c.LastFail != 0 {
+		t.Fatalf("%+v", c)
+	}
+	if out := e.want(200, "GET", "/k/status?html"); !strings.Contains(out, "<dt>run time<dd>-") {
+		t.Fatal(out)
+	}
+}
