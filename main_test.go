@@ -14,6 +14,8 @@ type env2 struct {
 	now    int64
 	pushes []string // "X-Title|X-Priority|topic|body"
 	status int      // ntfy reply code
+	file   string
+	url    string
 }
 
 func setup(t *testing.T) *env2 {
@@ -29,13 +31,36 @@ func setup(t *testing.T) *env2 {
 		w.WriteHeader(e.status)
 	}))
 	t.Cleanup(ntfy.Close)
-	a, err := newApp(filepath.Join(t.TempDir(), "checks.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.key, a.ntfyURL, a.now = "k", ntfy.URL, func() int64 { return e.now }
-	e.a = a
+	e.file, e.url = filepath.Join(t.TempDir(), "checks.db"), ntfy.URL
+	e.open()
+	t.Cleanup(func() { e.a.db.Close() })
 	return e
+}
+
+func (e *env2) open() {
+	a, err := newApp(e.file)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	a.key, a.ntfyURL, a.now = "k", e.url, func() int64 { return e.now }
+	e.a = a
+}
+
+func (e *env2) chk(slug string) *Check {
+	e.t.Helper()
+	c, err := e.a.get(slug)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return c
+}
+
+func (e *env2) count() int {
+	var n int
+	if err := e.a.db.QueryRow("SELECT count(*) FROM checks").Scan(&n); err != nil {
+		e.t.Fatal(err)
+	}
+	return n
 }
 
 func (e *env2) do(method, path string) (int, string) {
@@ -73,7 +98,7 @@ func TestLifecycle(t *testing.T) {
 	e.want(400, "GET", "/k/x?create=1&timeout=5")
 	e.want(400, "GET", "/k/x?create=1&priority=loud")
 	e.want(400, "GET", "/k/Bad%20Slug?create=1")
-	if len(e.a.checks) != 0 {
+	if e.count() != 0 {
 		t.Fatal("rejected requests wrote rows")
 	}
 
@@ -94,7 +119,7 @@ func TestLifecycle(t *testing.T) {
 	if len(e.pushes) != 2 || !strings.HasPrefix(e.pushes[1], "job is UP|default|t1|") {
 		t.Fatalf("pushes: %v", e.pushes)
 	}
-	if c := e.a.checks["job"]; c.Status != "up" || c.Timeout != 3600 {
+	if c := e.chk("job"); c.Status != "up" || c.Timeout != 3600 {
 		t.Fatalf("%+v", c)
 	}
 
@@ -111,17 +136,17 @@ func TestStartNoFinishAndNotifyFailure(t *testing.T) {
 	e.now += 301
 	e.status = 500
 	e.a.cron()
-	if e.a.checks["j"].Status != "new" {
+	if e.chk("j").Status != "new" {
 		t.Fatal("marked down despite ntfy failure")
 	}
 	e.status = 200
 	e.a.cron()
-	if len(e.pushes) != 1 || e.a.checks["j"].Status != "down" {
+	if len(e.pushes) != 1 || e.chk("j").Status != "down" {
 		t.Fatalf("pushes: %v", e.pushes)
 	}
 	e.status = 500
 	e.want(500, "GET", "/k/j") // recovery push fails: nothing written
-	if e.a.checks["j"].Status != "down" {
+	if e.chk("j").Status != "down" {
 		t.Fatal("state changed on failed recovery push")
 	}
 }
@@ -135,9 +160,10 @@ func TestPauseAndPersist(t *testing.T) {
 	if len(e.pushes) != 0 {
 		t.Fatal("paused check alerted")
 	}
-	b, err := newApp(e.a.file)
-	if err != nil || b.checks["j"] == nil || b.checks["j"].Status != "paused" {
-		t.Fatalf("reload: %v %+v", err, b.checks["j"])
+	e.a.db.Close()
+	e.open()
+	if c := e.chk("j"); c == nil || c.Status != "paused" {
+		t.Fatalf("reload: %+v", c)
 	}
 	if out := e.want(200, "GET", "/k/status"); strings.Contains(out, "t1") || !strings.Contains(out, `"slug":"j"`) {
 		t.Fatal(out)
@@ -145,7 +171,7 @@ func TestPauseAndPersist(t *testing.T) {
 	e.want(200, "GET", "/k/status?html")
 	e.want(405, "GET", "/k/j/delete")
 	e.want(303, "POST", "/k/j/delete")
-	if len(e.a.checks) != 0 {
+	if e.count() != 0 {
 		t.Fatal("not deleted")
 	}
 }

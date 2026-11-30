@@ -1,11 +1,13 @@
 // pingwatch: dead-man switch for cron jobs. Late or failed ping sends an ntfy push.
-// Stdlib only. State is an in-memory map persisted to one JSON file.
-// ponytail: whole map is rewritten on every change; fine to a few thousand checks, switch to SQLite beyond that.
+// State lives in SQLite (pure Go driver, no CGO).
+// ponytail: cron scans every non-paused row each minute; fine to tens of thousands of checks,
+// add a due_at column + index (see pingwatch-cloudflare) beyond that.
 package main
 
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -15,12 +17,13 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	_ "time/tzdata" // Alpine needs no tzdata package
+
+	_ "modernc.org/sqlite"
 )
 
 var (
@@ -85,8 +88,7 @@ type Check struct {
 
 type App struct {
 	mu        sync.Mutex
-	checks    map[string]*Check
-	file      string
+	db        *sql.DB
 	key       string
 	ntfyURL   string
 	ntfyTopic string
@@ -99,51 +101,72 @@ type App struct {
 	hc        *http.Client
 }
 
+const schema = `CREATE TABLE IF NOT EXISTS checks (
+  slug       TEXT PRIMARY KEY,
+  timeout    INTEGER NOT NULL,
+  grace      INTEGER NOT NULL,
+  topic      TEXT NOT NULL DEFAULT '',
+  priority   TEXT NOT NULL DEFAULT '',
+  status     TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','up','down','paused')),
+  last_ping  INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL DEFAULT 0,
+  alerted_at INTEGER NOT NULL DEFAULT 0,
+  last_body  TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+) STRICT`
+
+const cols = `slug,timeout,grace,topic,priority,status,last_ping,started_at,alerted_at,last_body,created_at`
+
 func newApp(file string) (*App, error) {
-	a := &App{
-		checks: map[string]*Check{}, file: file, loc: time.UTC, ntfyTopic: "pingwatch",
-		defTO: 86400, defGrace: 3600, hc: &http.Client{Timeout: 10 * time.Second},
-		now: func() int64 { return time.Now().Unix() },
-	}
-	b, err := os.ReadFile(file)
-	if os.IsNotExist(err) {
-		return a, nil
-	}
+	db, err := sql.Open("sqlite", "file:"+file+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}
-	return a, json.Unmarshal(b, &a.checks)
+	db.SetMaxOpenConns(1) // one writer; the app mutex serializes anyway
+	if _, err = db.Exec(schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &App{
+		db: db, loc: time.UTC, ntfyTopic: "pingwatch",
+		defTO: 86400, defGrace: 3600, hc: &http.Client{Timeout: 10 * time.Second},
+		now: func() int64 { return time.Now().Unix() },
+	}, nil
 }
 
-// save writes tmp + fsync + rename so a crash never leaves a torn file. Caller holds mu.
-func (a *App) save() error {
-	b, err := json.Marshal(a.checks)
+// list returns checks matching a constant WHERE clause, ordered by slug.
+func (a *App) list(where string, args ...any) ([]*Check, error) {
+	rows, err := a.db.Query("SELECT "+cols+" FROM checks WHERE "+where+" ORDER BY slug", args...)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	f, err := os.CreateTemp(a.dir(), ".checks-*")
-	if err != nil {
-		return err
+	defer rows.Close()
+	var out []*Check
+	for rows.Next() {
+		c := &Check{}
+		if err := rows.Scan(&c.Slug, &c.Timeout, &c.Grace, &c.Topic, &c.Priority, &c.Status,
+			&c.LastPing, &c.StartedAt, &c.AlertedAt, &c.LastBody, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
 	}
-	_, err = f.Write(b)
-	if err == nil {
-		err = f.Sync()
-	}
-	if e := f.Close(); err == nil {
-		err = e
-	}
-	if err != nil {
-		os.Remove(f.Name())
-		return err
-	}
-	return os.Rename(f.Name(), a.file)
+	return out, rows.Err()
 }
 
-func (a *App) dir() string {
-	if i := strings.LastIndexByte(a.file, '/'); i >= 0 {
-		return a.file[:i+1]
+// get returns nil, nil when the slug does not exist.
+func (a *App) get(slug string) (*Check, error) {
+	cs, err := a.list("slug = ?", slug)
+	if len(cs) == 0 {
+		return nil, err
 	}
-	return "."
+	return cs[0], err
+}
+
+func (a *App) put(c *Check) error {
+	_, err := a.db.Exec(`INSERT OR REPLACE INTO checks (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		c.Slug, c.Timeout, c.Grace, c.Topic, c.Priority, c.Status,
+		c.LastPing, c.StartedAt, c.AlertedAt, c.LastBody, c.CreatedAt)
+	return err
 }
 
 func (a *App) fmtT(t int64) string {
@@ -317,12 +340,11 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.mu.Lock()
-		delete(a.checks, slug)
-		err := a.save()
+		_, err := a.db.Exec("DELETE FROM checks WHERE slug = ?", slug)
 		a.mu.Unlock()
 		if err != nil {
-			log.Printf("save: %v", err)
-			text(w, "save failed", 500)
+			log.Printf("db: %v", err)
+			text(w, "db failed", 500)
 			return
 		}
 		back()
@@ -334,7 +356,12 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The lock is held across ntfy calls: serializes pings, so no double recovery push.
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	prev := a.checks[slug]
+	prev, err := a.get(slug)
+	if err != nil {
+		log.Printf("db: %v", err)
+		text(w, "db failed", 500)
+		return
+	}
 	if prev == nil && event != "edit" && q.Get("create") != "1" {
 		text(w, usage(origin, key, slug, fmt.Sprintf("Unknown check %q. Nothing was created.", slug)), 404)
 		return
@@ -379,10 +406,9 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		c := *prev
 		p.apply(&c)
-		a.checks[slug] = &c
-		if err := a.save(); err != nil {
-			log.Printf("save: %v", err)
-			text(w, "save failed", 500)
+		if err := a.put(&c); err != nil {
+			log.Printf("db: %v", err)
+			text(w, "db failed", 500)
 			return
 		}
 		back()
@@ -469,22 +495,12 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		row.StartedAt = now
 	}
 
-	a.checks[slug] = row
-	if err := a.save(); err != nil {
-		log.Printf("save: %v", err)
-		text(w, "save failed", 500)
+	if err := a.put(row); err != nil {
+		log.Printf("db: %v", err)
+		text(w, "db failed", 500)
 		return
 	}
 	text(w, "OK", 200)
-}
-
-func (a *App) sorted() []*Check {
-	out := make([]*Check, 0, len(a.checks))
-	for _, c := range a.checks {
-		out = append(out, c)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
-	return out
 }
 
 func nz(v int64) *int64 {
@@ -502,7 +518,13 @@ var (
 func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 	now := a.now()
 	a.mu.Lock()
-	cs := a.sorted()
+	cs, err := a.list("1")
+	if err != nil {
+		a.mu.Unlock()
+		log.Printf("db: %v", err)
+		text(w, "db failed", 500)
+		return
+	}
 	type row struct {
 		Slug        string  `json:"slug"`
 		Timeout     int64   `json:"timeout"`
@@ -615,8 +637,12 @@ func (a *App) cron() {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	changed := false
-	for _, c := range a.sorted() {
+	cs, err := a.list("status != 'paused'")
+	if err != nil {
+		log.Printf("db: %v", err)
+		return
+	}
+	for _, c := range cs {
 		var kind, msg string
 		switch {
 		case c.Status == "down":
@@ -647,11 +673,8 @@ func (a *App) cron() {
 		if kind == "down" {
 			c.StartedAt = 0
 		}
-		changed = true
-	}
-	if changed {
-		if err := a.save(); err != nil {
-			log.Printf("save: %v", err)
+		if err := a.put(c); err != nil {
+			log.Printf("db: %v", err) // alert resent next minute
 		}
 	}
 }
@@ -676,7 +699,7 @@ func envDur(k, def string) int64 {
 }
 
 func main() {
-	a, err := newApp(env("DATA", "/var/lib/pingwatch/checks.json"))
+	a, err := newApp(env("DATA", "/var/lib/pingwatch/checks.db"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -697,7 +720,7 @@ func main() {
 		}
 	}()
 	srv := &http.Server{
-		Addr: env("LISTEN", "127.0.0.1:8080"), Handler: a,
+		Addr: env("LISTEN", "127.0.0.1:5179"), Handler: a,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 	}
 	log.Fatal(srv.ListenAndServe())

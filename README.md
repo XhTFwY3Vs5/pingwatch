@@ -1,26 +1,35 @@
 # pingwatch
 
 Dead-man switch for cron jobs. Late or failed ping sends an ntfy push. Single static Go binary, stdlib only,
-~10 MB RAM, state in one JSON file. Built for a 128 MB Alpine micro VM behind a Cloudflare tunnel.
+~20 MB RAM, state in SQLite (pure Go driver, no CGO). Built for a 128 MB Alpine micro VM behind a Cloudflare tunnel.
 Same URL scheme as [pingwatch-cloudflare](https://github.com/XhTFwY3Vs5/pingwatch-cloudflare), no data migration (checks auto-create).
 
-## Build and install
+## Install
+
+Download `pingwatch-linux-amd64` (or `-arm64`) and `pingwatch.openrc` from the
+[releases page](https://github.com/XhTFwY3Vs5/pingwatch/releases), check against `SHA256SUMS`, then:
+
+    install -m755 pingwatch-linux-amd64 /usr/local/bin/pingwatch
+
+Or build it yourself:
 
     go test ./...
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o pingwatch .
     scp pingwatch vm:/usr/local/bin/
 
+Release: `git tag v0.1.0 && git push --tags` (GitHub Actions builds and publishes the binaries).
+
 On the VM (Alpine):
 
     apk add ca-certificates
     adduser -S -H pingwatch; mkdir -p /var/lib/pingwatch; chown pingwatch /var/lib/pingwatch
-    # copy openrc/pingwatch to /etc/init.d/ (chmod +x)
+    install -m755 pingwatch.openrc /etc/init.d/pingwatch
     echo 'PING_KEY=<openssl rand -hex 16>
     NTFY_URL=https://ntfy.example.com
     TZ=America/Chicago' > /etc/conf.d/pingwatch; chmod 600 /etc/conf.d/pingwatch
     rc-update add pingwatch; rc-service pingwatch start
 
-Cloudflare tunnel: point a public hostname at `http://127.0.0.1:8080`. The app trusts `X-Forwarded-Proto` only to print `https` URLs in usage text.
+Cloudflare tunnel: point a public hostname at `http://127.0.0.1:5179`. The app trusts `X-Forwarded-Proto` only to print `https` URLs in usage text.
 
 ## Config (env)
 
@@ -33,8 +42,8 @@ Cloudflare tunnel: point a public hostname at `http://127.0.0.1:8080`. The app t
 | `DEFAULT_TIMEOUT` / `DEFAULT_GRACE` | `1d` / `1h` | |
 | `REALERT_EVERY` | `6h` | `0` = alert once |
 | `HC_WATCHDOG_URL` | unset | pinged every minute; watch the watcher on healthchecks.io |
-| `LISTEN` | `127.0.0.1:8080` | |
-| `DATA` | `/var/lib/pingwatch/checks.json` | |
+| `LISTEN` | `127.0.0.1:5179` | |
+| `DATA` | `/var/lib/pingwatch/checks.db` | |
 
 ## URL
 
@@ -48,4 +57,5 @@ Durations: seconds or `s|m|h|d|w`, 60 s to 365 d. Params overwrite stored values
 
 - Single VM = single point of failure. Set `HC_WATCHDOG_URL`.
 - Overdue checks alert on the first tick after a restart.
-- Backup = copy `checks.json`.
+- Backup: `sqlite3 /var/lib/pingwatch/checks.db ".backup /tmp/b.db"` (WAL mode: do not just copy the `.db` file).
+- Inspect: `sqlite3 /var/lib/pingwatch/checks.db "SELECT slug,status FROM checks"` (`apk add sqlite`).

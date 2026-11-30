@@ -1,2 +1,4 @@
 /pingwatch
-*.json
+*.db
+*.db-*
+/dist
