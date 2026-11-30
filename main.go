@@ -510,6 +510,9 @@ func nz(v int64) *int64 {
 	return &v
 }
 
+// set at build time: -ldflags "-X main.version=..."
+var version = "dev"
+
 var (
 	colors = map[string]string{"up": "#2a2", "late": "#db0", "down": "#d22", "new": "#888", "paused": "#c80"}
 	prios  = []string{"", "min", "low", "default", "high", "urgent"}
@@ -560,9 +563,22 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 	}
 	esc := html.EscapeString
 	var b strings.Builder
-	b.WriteString(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>pingwatch</title>` +
-		`<style>body{font:14px system-ui;margin:1em}td,th{padding:.3em .8em;text-align:left}tr:nth-child(even){background:#8881}form{margin:0}@media(max-width:700px){tr:has(th){display:none}table,tbody,tr,td{display:block}tr{padding:.5em 0;border-bottom:1px solid #8884}td{padding:.2em .4em}td:nth-child(3)::before{content:"last ping: "}td:nth-child(4)::before{content:"due: "}td:empty{display:none}form input,form select,form button{font-size:16px;margin:.15em 0}}</style>` +
-		`<table><tr><th>check<th>status<th>last ping<th>due<th>run<th>last body<th>settings<th></tr>`)
+	b.WriteString(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>pingwatch</title><style>body{font:14px/1.4 system-ui,sans-serif;margin:0;padding:1.5rem;max-width:1100px;margin-inline:auto;color-scheme:light dark}
+h1{font-size:1.2rem;margin:0 0 1rem}h1 small{font-weight:400;opacity:.6;font-size:.75em;margin-left:.4em}
+.c{border:1px solid #8884;border-radius:10px;padding:.8rem 1rem;margin-bottom:.7rem;background:#8881}
+.i{display:grid;grid-template-columns:13rem 5rem 11rem 15rem 8rem 1fr;gap:.4rem 1rem;align-items:center;margin-bottom:.6rem}.i .n{font-weight:600;font-size:1.05rem;overflow:hidden;text-overflow:ellipsis}
+.p{justify-self:start}
+.p{color:#fff;border-radius:99px;padding:.1rem .7rem;font-size:.8rem;font-weight:600;text-transform:uppercase}
+.m{opacity:.75}.m b{font-weight:500;opacity:.7;margin-right:.3em}
+.b{font-family:ui-monospace,monospace;font-size:.85em;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.s{display:flex;align-items:center;gap:.8rem;border-top:1px solid #8883;padding-top:.6rem}.s form{display:flex;align-items:center;gap:.4rem .9rem;margin:0}.s form:first-child{flex:1}.s form:last-child{margin-left:auto}
+label{display:flex;align-items:center;gap:.4rem;white-space:nowrap}
+input,select,button{font:inherit;padding:.3rem .5rem;border:1px solid #8886;border-radius:6px;background:Canvas;color:CanvasText}
+input[name=timeout],input[name=grace]{width:5rem}input[name=topic]{width:9rem}
+button{cursor:pointer;white-space:nowrap;background:#8882}button:hover{background:#8885}
+button.save{background:#27d;border-color:#27d;color:#fff}button.save:hover{background:#16b}
+button.del{color:#d22;border-color:#d225}
+@media(max-width:900px){.i{display:flex;flex-wrap:wrap;gap:.3rem 1rem}.n{flex-basis:100%}.s{flex-wrap:wrap}.s form:first-child{flex-wrap:wrap}}@media(max-width:700px){body{padding:.8rem}.s form{flex-direction:column;align-items:stretch}label{justify-content:space-between}input,select{font-size:16px;width:auto!important;flex:1}.b{white-space:normal}}</style><h1>pingwatch <small>` + esc(version) + `</small></h1>`)
 	for _, c := range rows {
 		act := "/" + esc(key) + "/" + esc(c.Slug)
 		// late = up, past its period but still inside grace (no alert sent yet)
@@ -603,14 +619,18 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 		if c.CustomTopic {
 			ph = "custom (blank=keep, -=reset)"
 		}
-		fmt.Fprintf(&b, `<tr><td>%s<td style="color:%s"><b>%s</b><td>%s<td>%s<td>%s<td>%s`+
-			`<td><form method=post action="%s/edit">every <input name=timeout value="%s" size=4> grace <input name=grace value="%s" size=4> `+
-			`<select name=priority>%s</select> topic <input name=topic size=8 placeholder="%s"> <button>save</button></form>`+
-			`<td><form method=post action="%s/delete" onsubmit="return confirm('Delete %s?')"><button>delete</button></form></tr>`,
-			esc(c.Slug), colors[state], state, last, due, run, esc(body),
+		run = `<span class=m>` + run + `</span>`
+		body = `<span class=b title="` + esc(body) + `">` + esc(body) + `</span>`
+		fmt.Fprintf(&b, `<div class=c><div class=i><span class=n>%s</span><span class=p style="background:%s">%s</span>`+
+			`<span class=m><b>last ping</b>%s</span><span class=m><b>due</b>%s</span>%s%s</div>`+
+			`<div class=s><form method=post action="%s/edit">`+
+			`<label>every <input name=timeout value="%s"></label><label>grace <input name=grace value="%s"></label>`+
+			`<label>priority <select name=priority>%s</select></label><label>topic <input name=topic placeholder="%s"></label>`+
+			`<button class=save>Save</button></form>`+
+			`<form method=post action="%s/delete" onsubmit="return confirm('Delete %s?')"><button class=del>Delete</button></form></div></div>`,
+			esc(c.Slug), colors[state], state, last, due, run, body,
 			act, dur(c.Timeout), dur(c.Grace), opts, ph, act, esc(c.Slug))
 	}
-	b.WriteString("</table>")
 	w.Header().Set("content-type", "text/html; charset=utf-8")
 	w.Header().Set("cache-control", "no-store")
 	io.WriteString(w, b.String())
