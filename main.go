@@ -610,7 +610,7 @@ h1{font-size:1.2rem;margin:0 0 1rem}h1 small{font-weight:400;opacity:.6;font-siz
 .p{color:#fff;border-radius:99px;padding:.1rem .7rem;font-size:.8rem;font-weight:600;text-transform:uppercase}
 .m{opacity:.75}.m b{font-weight:500;opacity:.7;margin-right:.3em}
 a.b{color:inherit}.b{font-family:ui-monospace,monospace;font-size:.85em;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-summary{cursor:pointer;overflow:hidden;text-overflow:ellipsis}details dl{margin:.4rem 0 0;font-weight:400;font-size:.85rem}details dt{opacity:.6}details dd{margin:0 0 .2rem;font-family:ui-monospace,monospace;overflow-wrap:anywhere}
+summary{cursor:pointer;overflow:hidden;text-overflow:ellipsis}details dl{margin:.4rem 0 0;font-weight:400;font-size:.85rem}details dt,details dd{display:inline;margin:0}details dt{opacity:.6}details dt::after{content:": "}details dd{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .s{display:flex;align-items:center;gap:.8rem;border-top:1px solid #8883;padding-top:.6rem}.s form{display:flex;align-items:center;gap:.4rem .9rem;margin:0}.s form:first-child{flex:1}.s form:last-child{margin-left:auto}
 label{display:flex;align-items:center;gap:.4rem;white-space:nowrap}
 input,select,button{font:inherit;padding:.3rem .5rem;border:1px solid #8886;border-radius:6px;background:Canvas;color:CanvasText}
@@ -682,7 +682,7 @@ button.del{color:#d22;border-color:#d225}
 		} else {
 			body = `<span class=b></span>`
 		}
-		fmt.Fprintf(&b, `<div class=c><div class=i><details class=n><summary>%s</summary><dl><dt>ip<dd>%s</dl></details><span class=p style="background:%s">%s</span>`+
+		fmt.Fprintf(&b, `<div class=c><div class=i><details class=n><summary>%s</summary><dl><div><dt>ip<dd>%s</div></dl></details><span class=p style="background:%s">%s</span>`+
 			`<span class=m><b>last ping</b>%s</span><span class=m><b>due</b>%s</span>%s%s</div>`+
 			`<div class=s><form method=post action="%s/edit">`+
 			`<label>every <input name=timeout value="%s"></label><label>grace <input name=grace value="%s"></label>`+
