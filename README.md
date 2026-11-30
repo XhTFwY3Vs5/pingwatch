@@ -63,7 +63,7 @@ Cloudflare tunnel: point a public hostname at `http://127.0.0.1:5179`. The app t
 
 Unknown slug: 404 plus usage; nothing is created without `create=1`. `/<PING_KEY>/` prints generic usage.
 Durations: seconds or `s|m|h|d|w`, 60 s to 365 d. Params overwrite stored values; absent ones keep them.
-`/<PING_KEY>/status` is JSON; add `?html` for a table with edit, delete and a details section. `last_ip` is the sender of the latest ping (`CF-Connecting-IP`, else `X-Forwarded-For`, else the socket peer).
+`/<PING_KEY>/status` is JSON; add `?html` for a table with edit, delete and a click-to-expand slug showing details. `last_ip` is the sender of the latest ping (`CF-Connecting-IP`, else `X-Forwarded-For`, else the socket peer).
 
 ## Notes
 

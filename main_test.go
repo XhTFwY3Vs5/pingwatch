@@ -198,7 +198,7 @@ func TestLastIP(t *testing.T) {
 	if ip := e.chk("j").LastIP; ip != "127.0.0.1" {
 		t.Fatal(ip)
 	}
-	if out := e.want(200, "GET", "/k/status?html"); !strings.Contains(out, "<summary>details</summary>") || !strings.Contains(out, "127.0.0.1") {
+	if out := e.want(200, "GET", "/k/status?html"); !strings.Contains(out, "<dt>ip<dd>127.0.0.1") || !strings.Contains(out, "127.0.0.1") {
 		t.Fatal(out)
 	}
 }

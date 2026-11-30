@@ -605,12 +605,12 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 	b.WriteString(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>pingwatch</title><style>body{font:14px/1.4 system-ui,sans-serif;margin:0;padding:1.5rem;max-width:1100px;margin-inline:auto;color-scheme:light dark}
 h1{font-size:1.2rem;margin:0 0 1rem}h1 small{font-weight:400;opacity:.6;font-size:.75em;margin-left:.4em}
 .c{border:1px solid #8884;border-radius:10px;padding:.8rem 1rem;margin-bottom:.7rem;background:#8881}
-.i{display:grid;grid-template-columns:13rem 5rem 11rem 15rem 8rem 1fr;gap:.4rem 1rem;align-items:center;margin-bottom:.6rem}.i .n{font-weight:600;font-size:1.05rem;overflow:hidden;text-overflow:ellipsis}
+.i{display:grid;grid-template-columns:13rem 5rem 11rem 15rem 8rem 1fr;gap:.4rem 1rem;align-items:start;margin-bottom:.6rem}.i .n{font-weight:600;font-size:1.05rem;overflow:hidden;text-overflow:ellipsis}
 .p{justify-self:start}
 .p{color:#fff;border-radius:99px;padding:.1rem .7rem;font-size:.8rem;font-weight:600;text-transform:uppercase}
 .m{opacity:.75}.m b{font-weight:500;opacity:.7;margin-right:.3em}
 a.b{color:inherit}.b{font-family:ui-monospace,monospace;font-size:.85em;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-details{margin:-.2rem 0 .6rem}summary{cursor:pointer;opacity:.7;width:max-content}details dl{margin:.4rem 0 0;display:grid;grid-template-columns:auto 1fr;gap:.2rem 1rem}details dt{opacity:.6}details dd{margin:0;font-family:ui-monospace,monospace}
+summary{cursor:pointer;overflow:hidden;text-overflow:ellipsis}details dl{margin:.4rem 0 0;font-weight:400;font-size:.85rem}details dt{opacity:.6}details dd{margin:0 0 .2rem;font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .s{display:flex;align-items:center;gap:.8rem;border-top:1px solid #8883;padding-top:.6rem}.s form{display:flex;align-items:center;gap:.4rem .9rem;margin:0}.s form:first-child{flex:1}.s form:last-child{margin-left:auto}
 label{display:flex;align-items:center;gap:.4rem;white-space:nowrap}
 input,select,button{font:inherit;padding:.3rem .5rem;border:1px solid #8886;border-radius:6px;background:Canvas;color:CanvasText}
@@ -682,15 +682,14 @@ button.del{color:#d22;border-color:#d225}
 		} else {
 			body = `<span class=b></span>`
 		}
-		fmt.Fprintf(&b, `<div class=c><div class=i><span class=n>%s</span><span class=p style="background:%s">%s</span>`+
+		fmt.Fprintf(&b, `<div class=c><div class=i><details class=n><summary>%s</summary><dl><dt>ip<dd>%s</dl></details><span class=p style="background:%s">%s</span>`+
 			`<span class=m><b>last ping</b>%s</span><span class=m><b>due</b>%s</span>%s%s</div>`+
-			`<details><summary>details</summary><dl><dt>ip<dd>%s</dl></details>`+
 			`<div class=s><form method=post action="%s/edit">`+
 			`<label>every <input name=timeout value="%s"></label><label>grace <input name=grace value="%s"></label>`+
 			`<label>priority <select name=priority>%s</select></label><label>topic <input name=topic placeholder="%s"></label>`+
 			`<button class=save>Save</button></form>`+
 			`<form method=post action="%s/delete" onsubmit="return confirm('Delete %s?')"><button class=del>Delete</button></form></div></div>`,
-			esc(c.Slug), colors[state], state, last, due, run, body, esc(orDash(c.LastIP)),
+			esc(c.Slug), esc(orDash(c.LastIP)), colors[state], state, last, due, run, body,
 			act, dur(c.Timeout), dur(c.Grace), opts, ph, act, esc(c.Slug))
 	}
 	// ponytail: polls every 10s, re-fetches whole page; add SSE only if many checks or sub-second updates needed
