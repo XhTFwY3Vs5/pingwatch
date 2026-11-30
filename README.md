@@ -4,6 +4,18 @@ Dead-man switch for cron jobs. Late or failed ping sends an ntfy push. Single st
 ~20 MB RAM, state in SQLite (pure Go driver, no CGO). Built for a 128 MB Alpine micro VM behind a Cloudflare tunnel.
 Same URL scheme as [pingwatch-cloudflare](https://github.com/XhTFwY3Vs5/pingwatch-cloudflare), no data migration (checks auto-create).
 
+## Quick start
+
+    git clone https://github.com/XhTFwY3Vs5/pingwatch && cd pingwatch
+    cp .env.example .env        # set PING_KEY (openssl rand -hex 16); DATA=./checks.db for local runs
+    . ./.env                    # lines are `export`ed, so the binary sees them
+    go run .
+
+Then ping it:
+
+    curl "http://127.0.0.1:5179/$PING_KEY/backup?create=1&timeout=1d"
+    curl "http://127.0.0.1:5179/$PING_KEY/status?html"
+
 ## Install
 
 Download `pingwatch-linux-amd64` (or `-arm64`) and `pingwatch.openrc` from the
