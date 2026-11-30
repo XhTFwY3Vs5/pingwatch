@@ -563,6 +563,10 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		text(w, "db failed", 500)
 		return
 	}
+	if q.Has("html") && r.Method == "POST" { // status page button
+		back()
+		return
+	}
 	text(w, "OK", 200)
 }
 
@@ -635,8 +639,8 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 	var b strings.Builder
 	b.WriteString(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>pingwatch</title><style>body{font:14px/1.4 system-ui,sans-serif;margin:0;padding:1.5rem;max-width:1100px;margin-inline:auto;color-scheme:light dark}
 h1{font-size:1.2rem;margin:0 0 1rem}h1 small{font-weight:400;opacity:.6;font-size:.75em;margin-left:.4em}
-.c{border:1px solid #8884;border-radius:10px;padding:.8rem 1rem;margin-bottom:.7rem;background:#8881}
-.i{display:grid;grid-template-columns:13rem 5rem 11rem 15rem 8rem 1fr;gap:.4rem 1rem;align-items:start;margin-bottom:.6rem}.i .n{font-weight:600;font-size:1.05rem;overflow:hidden;text-overflow:ellipsis}
+.c{position:relative;border:1px solid #8884;border-radius:10px;padding:.8rem 1rem;margin-bottom:.7rem;background:#8881}
+.i{display:grid;grid-template-columns:13rem 5rem 11rem 15rem 8rem 1fr;gap:.4rem 1rem;align-items:start;margin-bottom:.6rem;padding-right:3rem}.i .n{font-weight:600;font-size:1.05rem;overflow:hidden;text-overflow:ellipsis}
 .p{justify-self:start}
 .p{color:#fff;border-radius:99px;padding:.1rem .7rem;font-size:.8rem;font-weight:600;text-transform:uppercase}
 .m{opacity:.75}.m b{font-weight:500;opacity:.7;margin-right:.3em}
@@ -649,7 +653,8 @@ input[name=timeout],input[name=grace]{width:5rem}input[name=topic]{width:9rem}
 button{cursor:pointer;white-space:nowrap;background:#8882}button:hover{background:#8885}
 button.save{background:#27d;border-color:#27d;color:#fff}button.save:hover{background:#16b}
 button.del{color:#d22;border-color:#d225}
-@media(max-width:900px){.i{display:flex;flex-wrap:wrap;gap:.3rem 1rem}.n{flex-basis:100%}.s{flex-wrap:wrap}.s form:first-child{flex-wrap:wrap}}@media(max-width:700px){body{padding:.8rem}.s form{flex-direction:column;align-items:stretch}label{display:grid;grid-template-columns:4.5rem 1fr}.s form,label{min-width:0;max-width:100%}.s form:first-child{flex-basis:100%}input,select{font-size:16px;width:auto!important;flex:1;min-width:0}.b{white-space:normal}}</style><h1>pingwatch <small>` + esc(version) + `</small></h1>`)
+.s form.z{position:absolute;top:.55rem;right:1rem}
+@media(max-width:900px){.i{display:flex;flex-wrap:wrap;gap:.3rem 1rem}.n{flex-basis:100%}.s{flex-wrap:wrap}.s form:first-child{flex-wrap:wrap}}@media(max-width:700px){body{padding:.8rem}.i{padding-right:0}.s form.z{position:static}.s form{flex-direction:column;align-items:stretch}label{display:grid;grid-template-columns:4.5rem 1fr}.s form,label{min-width:0;max-width:100%}.s form:first-child{flex-basis:100%}input,select{font-size:16px;width:auto!important;flex:1;min-width:0}.b{white-space:normal}}</style><h1>pingwatch <small>` + esc(version) + `</small></h1>`)
 	state := func(c row) string {
 		// late = up, past its period but still inside grace (no alert sent yet)
 		if c.Status == "up" && now > *c.LastPing+c.Timeout {
@@ -657,7 +662,7 @@ button.del{color:#d22;border-color:#d225}
 		}
 		return c.Status
 	}
-	// down/late first, then newest ping first; slug order breaks ties (stable)
+	// down/late first, paused last, then newest ping first; slug order breaks ties (stable)
 	bad := func(c row) bool { s := state(c); return s == "down" || s == "late" }
 	lp := func(c row) int64 {
 		if c.LastPing == nil {
@@ -666,6 +671,9 @@ button.del{color:#d22;border-color:#d225}
 		return *c.LastPing
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
+		if pi, pj := rows[i].Status == "paused", rows[j].Status == "paused"; pi != pj {
+			return pj
+		}
 		if bi, bj := bad(rows[i]), bad(rows[j]); bi != bj {
 			return bi
 		}
@@ -726,6 +734,12 @@ button.del{color:#d22;border-color:#d225}
 			{"run time", d}, {"last start", at(c.LastStart)}, {"last failure", at(c.LastFail)}} {
 			det += "<div><dt>" + kv[0] + ":<dd>" + esc(kv[1]) + "</div>"
 		}
+		pz := `<button title="Pause: no alerts until resumed or the next success ping" aria-label=Pause><svg width=12 height=12 viewBox="0 0 12 12" fill=currentColor style="display:block"><rect x=1.5 y=1 width=3 height=10 rx=.6 /><rect x=7.5 y=1 width=3 height=10 rx=.6 /></svg></button>`
+		act2 := act + "/pause?html"
+		if c.Status == "paused" {
+			pz = `<button title="Resume: un-pause and restart the clock" aria-label=Resume><svg width=12 height=12 viewBox="0 0 12 12" fill=currentColor style="display:block"><path d="M2.5 1 10.5 6 2.5 11z" /></svg></button>`
+			act2 = act + "/resume?html"
+		}
 		run = `<span class=m>` + run + `</span>`
 		if c.LastBody != "" {
 			body = `<a class=b href="` + act + `/body" download title="` + esc(c.LastBody) + `">` + esc(body) + `</a>`
@@ -738,9 +752,10 @@ button.del{color:#d22;border-color:#d225}
 			`<label>every <input name=timeout value="%s"></label><label>grace <input name=grace value="%s"></label>`+
 			`<label>priority <select name=priority>%s</select></label><label>topic <input name=topic placeholder="%s"></label>`+
 			`<button class=save>Save</button></form>`+
+			`<form class=z method=post action="%s">%s</form>`+
 			`<form method=post action="%s/delete" onsubmit="return confirm('Delete %s?')"><button class=del>Delete</button></form></div></div>`,
 			esc(c.Slug), det, colors[state], state, last, due, run, body,
-			act, dur(c.Timeout), dur(c.Grace), opts, ph, act, esc(c.Slug))
+			act, dur(c.Timeout), dur(c.Grace), opts, ph, act2, pz, act, esc(c.Slug))
 	}
 	// ponytail: polls every 10s, re-fetches whole page; add SSE only if many checks or sub-second updates needed
 	b.WriteString(`<script>let d=0;addEventListener("input",()=>d=1);setInterval(async()=>{` +
