@@ -2,7 +2,6 @@
 
 Dead-man switch for cron jobs. Late or failed ping sends an ntfy push. Single static Go binary, stdlib only,
 ~20 MB RAM, state in SQLite (pure Go driver, no CGO). Built for a 128 MB Alpine micro VM behind a Cloudflare tunnel.
-Same URL scheme as [pingwatch-cloudflare](https://github.com/XhTFwY3Vs5/pingwatch-cloudflare), no data migration (checks auto-create).
 
 ## Quick start
 
