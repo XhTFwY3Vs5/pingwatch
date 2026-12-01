@@ -591,7 +591,7 @@ func nz(v int64) *int64 {
 var version = "dev"
 
 var (
-	colors = map[string]string{"up": "#2a2", "late": "#db0", "down": "#d22", "new": "#888", "paused": "#c80"}
+	colors = map[string]string{"up": "#2a2", "late": "#db0", "down": "#d22", "new": "#888", "paused": "#666"}
 	prios  = []string{"", "min", "low", "default", "high", "urgent"}
 )
 
