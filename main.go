@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -139,6 +140,9 @@ const schema = `CREATE TABLE IF NOT EXISTS checks (
 const cols = `slug,timeout,grace,topic,priority,status,last_ping,started_at,alerted_at,last_body,last_ip,last_ua,last_event,last_exit,last_dur,last_start,last_fail,created_at`
 
 func newApp(file string) (*App, error) {
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", "file:"+file+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
