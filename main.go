@@ -655,7 +655,7 @@ h1{font-size:1.2rem;margin:0 0 1rem}h1 small{font-weight:400;opacity:.6;font-siz
 .p{color:#fff;border-radius:99px;padding:.1rem .7rem;font-size:.8rem;font-weight:600;text-transform:uppercase}
 .m{opacity:.75}.m b{font-weight:500;opacity:.7;margin-right:.3em}
 a.b{color:inherit}.b{font-family:ui-monospace,monospace;font-size:.85em;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-summary{cursor:pointer;overflow:hidden;text-overflow:ellipsis}.n[open]{grid-column:1/-1}details dl{margin:.4rem 0 0;font-weight:400;font-size:.85rem}details dl div{white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}details dt,details dd{display:inline;margin:0}details dt{opacity:.6;margin-right:.4em}details dd{font-family:ui-monospace,monospace;}
+summary{cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}[open]>summary{white-space:normal;overflow-wrap:anywhere}.n[open]{grid-column:1/-1}details dl{margin:.4rem 0 0;font-weight:400;font-size:.85rem}details dl div{white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}details dt,details dd{display:inline;margin:0}details dt{opacity:.6;margin-right:.4em}details dd{font-family:ui-monospace,monospace;}
 .s{display:flex;align-items:center;gap:.8rem;border-top:1px solid #8883;padding-top:.6rem}.s form{display:flex;align-items:center;gap:.4rem .9rem;margin:0}.s form:first-child{flex:1}.s form:last-child{margin-left:auto}
 label{display:flex;align-items:center;gap:.4rem;white-space:nowrap}
 input,select,button{font:inherit;padding:.3rem .5rem;border:1px solid #8886;border-radius:6px;background:Canvas;color:CanvasText}
@@ -756,7 +756,7 @@ button.del{color:#d22;border-color:#d225}
 		} else {
 			body = `<span class=b></span>`
 		}
-		fmt.Fprintf(&b, `<div class=c><div class=i><details class=n><summary>%s</summary><dl>%s</dl></details><span class=p style="background:%s">%s</span>`+
+		fmt.Fprintf(&b, `<div class=c><div class=i><details class=n><summary title="%s">%s</summary><dl>%s</dl></details><span class=p style="background:%s">%s</span>`+
 			`<span class=m><b>last ping</b>%s</span><span class=m><b>due</b>%s</span>%s%s</div>`+
 			`<div class=s><form method=post action="%s/edit">`+
 			`<label>every <input name=timeout value="%s"></label><label>grace <input name=grace value="%s"></label>`+
@@ -764,7 +764,7 @@ button.del{color:#d22;border-color:#d225}
 			`<button class=save>Save</button></form>`+
 			`<form class=z method=post action="%s">%s</form>`+
 			`<form method=post action="%s/delete" onsubmit="return confirm('Delete %s?')"><button class=del>Delete</button></form></div></div>`,
-			esc(c.Slug), det, colors[state], state, last, due, run, body,
+			esc(c.Slug), esc(c.Slug), det, colors[state], state, last, due, run, body,
 			act, dur(c.Timeout), dur(c.Grace), opts, ph, act2, pz, act, esc(c.Slug))
 	}
 	// ponytail: polls every 10s, re-fetches whole page; add SSE only if many checks or sub-second updates needed
