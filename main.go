@@ -706,10 +706,7 @@ button.del{color:#d22;border-color:#d225}
 		if c.DueLocal != "" {
 			due = esc(c.DueLocal)
 		}
-		body := c.LastBody
-		if len(body) > 200 {
-			body = body[:200]
-		}
+		body := ""
 		opts := ""
 		list := prios
 		if c.Priority != "" && !contains(prios, c.Priority) {
@@ -756,7 +753,7 @@ button.del{color:#d22;border-color:#d225}
 		}
 		run = `<span class=m>` + run + `</span>`
 		if c.LastBody != "" {
-			body = `<a class=b href="` + act + `/body" download title="` + esc(c.LastBody) + `">` + esc(body) + `</a>`
+			body = `<a class=b href="` + act + `/body" download title="` + esc(c.LastBody) + `">data</a>`
 		} else {
 			body = `<span class=b></span>`
 		}
