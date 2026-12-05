@@ -91,6 +91,14 @@ func TestParseDuration(t *testing.T) {
 	}
 }
 
+func TestAgoDays(t *testing.T) {
+	for seconds, want := range map[int64]string{86400 - 1: "24h", 86400: "1d", 36 * 3600: "2d"} {
+		if got := ago(seconds); got != want {
+			t.Errorf("ago(%d) = %q, want %q", seconds, got, want)
+		}
+	}
+}
+
 func TestLifecycle(t *testing.T) {
 	e := setup(t)
 	e.want(404, "GET", "/wrong/x?create=1")

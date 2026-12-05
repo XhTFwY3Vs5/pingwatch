@@ -71,6 +71,8 @@ func dur(s int64) string {
 
 func ago(s int64) string {
 	switch {
+	case s >= 86400:
+		return fmt.Sprintf("%dd", (s+43200)/86400)
 	case s >= 3600:
 		return fmt.Sprintf("%dh", (s+1800)/3600)
 	case s >= 60:
