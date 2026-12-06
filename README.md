@@ -72,3 +72,7 @@ Durations: seconds or `s|m|h|d|w`, 60 s to 365 d. Params overwrite stored values
 - Overdue checks alert on the first tick after a restart.
 - Backup: `sqlite3 /var/lib/pingwatch/checks.db ".backup /tmp/b.db"` (WAL mode: do not just copy the `.db` file).
 - Inspect: `sqlite3 /var/lib/pingwatch/checks.db "SELECT slug,status FROM checks"` (`apk add sqlite`).
+
+## License
+
+[GNU General Public License v3.0 only](LICENSE) (`GPL-3.0-only`).
