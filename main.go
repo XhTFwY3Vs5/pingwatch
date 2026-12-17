@@ -885,7 +885,7 @@ func main() {
 	a.ntfyURL = strings.TrimRight(env("NTFY_URL", "https://ntfy.sh"), "/")
 	a.ntfyTopic = env("NTFY_TOPIC", "pingwatch")
 	a.watchdog = os.Getenv("HC_WATCHDOG_URL")
-	a.defTO, a.defGrace, a.realert = envDur("DEFAULT_TIMEOUT", "1d"), envDur("DEFAULT_GRACE", "1h"), envDur("REALERT_EVERY", "6h")
+	a.defTO, a.defGrace, a.realert = envDur("DEFAULT_TIMEOUT", "1d"), envDur("DEFAULT_GRACE", "1h"), envDur("REALERT_EVERY", "0")
 	if a.loc, err = time.LoadLocation(env("TZ", "UTC")); err != nil {
 		log.Fatal(err)
 	}

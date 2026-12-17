@@ -53,7 +53,7 @@ Cloudflare tunnel: point a public hostname at `http://127.0.0.1:5179`. The app t
 | `NTFY_TOPIC` | `pingwatch` | default topic; the topic is the secret on a public ntfy |
 | `TZ` | `UTC` | for times in alerts |
 | `DEFAULT_TIMEOUT` / `DEFAULT_GRACE` | `1d` / `1h` | |
-| `REALERT_EVERY` | `6h` | `0` = alert once |
+| `REALERT_EVERY` | `0` | re-alert interval; `0` = alert once |
 | `HC_WATCHDOG_URL` | unset | pinged every minute; watch the watcher on healthchecks.io |
 | `LISTEN` | `127.0.0.1:5179` | |
 | `DATA` | `/var/lib/pingwatch/checks.db` | |
