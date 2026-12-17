@@ -233,7 +233,7 @@ func (a *App) notify(c *Check, kind, body string) bool {
 	if kind != "up" {
 		prio = c.Priority
 		if prio == "" {
-			prio = "high"
+			prio = "default"
 		}
 	}
 	req.Header.Set("X-Title", fmt.Sprintf(kinds[kind].title, c.Slug))
@@ -598,7 +598,7 @@ var version = "dev"
 
 var (
 	colors = map[string]string{"up": "#2a2", "late": "#db0", "down": "#d22", "new": "#888", "paused": "#666"}
-	prios  = []string{"", "min", "low", "default", "high", "urgent"}
+	prios  = []string{"", "min", "low", "high", "urgent"}
 )
 
 func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
@@ -711,16 +711,20 @@ button.del{color:#d22;border-color:#d225}
 		body := ""
 		opts := ""
 		list := prios
-		if c.Priority != "" && !contains(prios, c.Priority) {
-			list = append(append([]string{}, prios...), c.Priority)
+		cur := c.Priority
+		if cur == "default" { // same as blank
+			cur = ""
+		}
+		if cur != "" && !contains(prios, cur) {
+			list = append(append([]string{}, prios...), cur)
 		}
 		for _, o := range list {
 			sel, label := "", o
-			if o == c.Priority {
+			if o == cur {
 				sel = " selected"
 			}
 			if o == "" {
-				label = "high (default)"
+				label = "default"
 			}
 			opts += fmt.Sprintf(`<option value="%s"%s>%s</option>`, esc(o), sel, esc(label))
 		}
