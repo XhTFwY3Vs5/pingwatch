@@ -247,3 +247,21 @@ func TestDetails(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestStatusCounts(t *testing.T) {
+	e := setup(t)
+	e.want(200, "GET", "/k/up1?create=1&timeout=10m&grace=10m")
+	e.want(200, "GET", "/k/up2?create=1&timeout=10m&grace=10m")
+	e.want(200, "GET", "/k/late1?create=1&timeout=1m&grace=10m")
+	e.want(200, "GET", "/k/down1/fail?create=1")
+	e.want(200, "GET", "/k/paused1?create=1")
+	e.want(200, "GET", "/k/paused1/pause")
+	e.want(200, "GET", "/k/new1/start?create=1")
+	e.now += 120
+	out := e.want(200, "GET", "/k/status?html")
+	for _, want := range []string{"<b>6</b>total", "<b>2</b>online", "<b>1</b>late", "<b>1</b>offline"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in status html", want)
+		}
+	}
+}

@@ -654,7 +654,9 @@ func (a *App) status(w http.ResponseWriter, asHTML bool, key string) {
 	esc := html.EscapeString
 	var b strings.Builder
 	b.WriteString(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>pingwatch</title><link rel=icon href=/favicon.png><style>:root{color-scheme:light dark}body{font:14px/1.4 system-ui,sans-serif;margin:0;padding:1.5rem;max-width:1100px;margin-inline:auto}
-h1{font-size:1.2rem;margin:0 0 1rem}h1 small{font-weight:400;opacity:.6;font-size:.75em;margin-left:.4em}
+h1{font-size:1.2rem;margin:0}h1 small{font-weight:400;opacity:.6;font-size:.75em;margin-left:.4em}
+.h{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:.4rem 1rem;margin:0 0 1rem}
+.sum{display:flex;flex-wrap:wrap;gap:.4rem 1rem;font-size:.9rem}.sum span{white-space:nowrap;opacity:.85}.sum b{font-weight:600;margin-right:.25em}.sum i{display:inline-block;width:.6em;height:.6em;border-radius:50%;margin-right:.35em}
 .c{position:relative;border:1px solid #8884;border-radius:10px;padding:.8rem 1rem;margin-bottom:.7rem;background:#8881}
 .i{display:grid;grid-template-columns:13rem 5rem 11rem 15rem 8rem 1fr;gap:.4rem 1rem;align-items:start;margin-bottom:.6rem;padding-right:3rem}.i .n{font-weight:600;font-size:1.05rem;overflow:hidden;text-overflow:ellipsis}
 .p{justify-self:start}
@@ -670,7 +672,7 @@ button{cursor:pointer;white-space:nowrap;background:#8882}button:hover{backgroun
 button.save{background:#27d;border-color:#27d;color:#fff}button.save:hover{background:#16b}
 button.del{color:#d22;border-color:#d225}
 .s form.z{position:absolute;top:.55rem;right:1rem}
-@media(max-width:900px){.i{display:flex;flex-wrap:wrap;gap:.3rem 1rem}.n{flex-basis:100%}.s{flex-wrap:wrap}.s form:first-child{flex-wrap:wrap}}@media(max-width:700px){body{padding:.8rem}.i{padding-right:0}.s form.z{position:static}.s form{flex-direction:column;align-items:stretch}label{display:grid;grid-template-columns:4.5rem 1fr}.s form,label{min-width:0;max-width:100%}.s form:first-child{flex-basis:100%}input,select{font-size:16px;width:auto!important;flex:1;min-width:0}.b{white-space:normal}}</style><h1>pingwatch <small>` + esc(version) + `</small></h1>`)
+@media(max-width:900px){.i{display:flex;flex-wrap:wrap;gap:.3rem 1rem}.n{flex-basis:100%}.s{flex-wrap:wrap}.s form:first-child{flex-wrap:wrap}}@media(max-width:700px){body{padding:.8rem}.i{padding-right:0}.s form.z{position:static}.s form{flex-direction:column;align-items:stretch}label{display:grid;grid-template-columns:4.5rem 1fr}.s form,label{min-width:0;max-width:100%}.s form:first-child{flex-basis:100%}input,select{font-size:16px;width:auto!important;flex:1;min-width:0}.b{white-space:normal}}</style>`)
 	state := func(c row) string {
 		// late = up, past its period but still inside grace (no alert sent yet)
 		if c.Status == "up" && now > *c.LastPing+c.Timeout {
@@ -678,6 +680,23 @@ button.del{color:#d22;border-color:#d225}
 		}
 		return c.Status
 	}
+	var up, late, down int
+	for _, c := range rows {
+		switch state(c) {
+		case "up":
+			up++
+		case "late":
+			late++
+		case "down":
+			down++
+		}
+	}
+	fmt.Fprintf(&b, `<div class=h><h1>pingwatch <small>%s</small></h1><div class=sum>`+
+		`<span><b>%d</b>total</span>`+
+		`<span><i style="background:%s"></i><b>%d</b>online</span>`+
+		`<span><i style="background:%s"></i><b>%d</b>late</span>`+
+		`<span><i style="background:%s"></i><b>%d</b>offline</span></div></div>`,
+		esc(version), len(rows), colors["up"], up, colors["late"], late, colors["down"], down)
 	// down/late first, paused last, then newest ping first; slug order breaks ties (stable)
 	bad := func(c row) bool { s := state(c); return s == "down" || s == "late" }
 	lp := func(c row) int64 {
